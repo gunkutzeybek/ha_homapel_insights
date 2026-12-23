@@ -15,13 +15,19 @@ from .models import EntityWindow, OnEvent
 
 
 def on_event_to_wire(event: OnEvent) -> dict:
-    """One §6.1 on-event: {start, duration_s, manual, away}."""
-    return {
+    """One §6.1 on-event: {start, duration_s, away} plus `manual` when known.
+
+    The wire field is a plain bool, so "not known" is expressed by leaving the
+    key out rather than by sending a value that would be a guess.
+    """
+    wire: dict = {
         "start": event.start.isoformat(),
         "duration_s": event.duration_s,
-        "manual": event.manual,
         "away": event.away,
     }
+    if event.manual is not None:
+        wire["manual"] = event.manual
+    return wire
 
 
 def to_observation(window: EntityWindow) -> dict:

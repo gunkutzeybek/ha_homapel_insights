@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Laris Insights",
-        "description": "Laris analyses your home locally and sends only compact, aggregated observations to the cloud, which decides which suggestions are worth showing you. Paste the API key from your Laris dashboard ({dashboard_url}) — the same key you gave the Homapel Conversation integration.",
+        "description": "Laris analyses your home locally and sends only compact, aggregated observations to the cloud, which decides which suggestions are worth showing you. So that Laris knows what your home can do, it also sends the list of your devices: their names, rooms, types and models — never who is home. Paste the API key from your Laris dashboard ({dashboard_url}) — the same key you gave the Homapel Conversation integration.",
         "data": {
           "api_key": "Laris API key",
           "cloud_base_url": "Insights endpoint",
@@ -51,6 +51,27 @@
       "unit_mismatch": "That API key belongs to a different Laris unit.",
       "reauth_successful": "The API key was updated.",
       "reconfigure_successful": "The endpoints were updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Household",
+        "description": "Laris decides whether somebody is home from your Home Assistant persons: the home counts as occupied while at least one person with a device tracker is home. Leave out anyone who should not count — a child without a phone, a guest, a person whose tracker is unreliable.",
+        "data": {
+          "excluded_persons": "Persons to leave out"
+        },
+        "data_description": {
+          "excluded_persons": "These persons are ignored when Laris works out whether the home is empty. Persons without a device tracker are never counted."
+        }
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "home_occupied": {
+        "name": "Laris home occupied"
+      }
     }
   },
   "issues": {

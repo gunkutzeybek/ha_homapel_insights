@@ -1,8 +1,8 @@
 """HA Store wrapper: last-run cursor + queued feedback (HA-coupled).
 
 Cloud dedupe is handled cloud-side (one upserted row per entity), so this keeps
-only the small local state the edge owns: when we last ran, and feedback actions
-awaiting the next upload poll.
+only the small local state the edge owns: when we last ran, feedback actions
+awaiting the next upload poll, and which inventory the cloud last accepted.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ class InsightsStore:
             "feedback_queue": [],
             "last_run": None,
             "pending_actions": {},
+            "inventory": {},
         }
 
     async def load(self) -> None:
@@ -35,6 +36,7 @@ class InsightsStore:
         self._data.setdefault("feedback_queue", [])
         self._data.setdefault("last_run", None)
         self._data.setdefault("pending_actions", {})
+        self._data.setdefault("inventory", {})
 
     async def save(self) -> None:
         await self._store.async_save(self._data)
@@ -55,6 +57,19 @@ class InsightsStore:
     def pop_action(self, suggestion_id: str) -> dict | None:
         """Take the stashed action for a suggestion (removing it)."""
         return self._data["pending_actions"].pop(suggestion_id, None)
+
+    @property
+    def inventory_hash(self) -> str | None:
+        """Hash of the inventory the cloud last accepted."""
+        return self._data["inventory"].get("hash")
+
+    @property
+    def inventory_sent_at(self) -> str | None:
+        """When that upload happened (ISO 8601, UTC)."""
+        return self._data["inventory"].get("sent_at")
+
+    def set_inventory_sent(self, inventory_hash: str, sent_at: str) -> None:
+        self._data["inventory"] = {"hash": inventory_hash, "sent_at": sent_at}
 
     @property
     def last_run(self) -> str | None:

@@ -22,6 +22,7 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClien
 from custom_components.homapel_insights.const import (
     CONF_API_KEY,
     CONF_CLOUD_BASE_URL,
+    CONF_EXCLUDED_PERSONS,
     CONF_OPT_IN,
     CONF_UNIT_ID,
     CONF_VOICE_API_BASE,
@@ -375,3 +376,37 @@ async def test_reconfigure_reports_an_unreachable_endpoint(
 
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"base": "cannot_connect"}
+
+
+# --- options: who is left out of the occupancy rule ---------------------------
+
+
+async def test_options_flow_stores_the_excluded_persons(hass: HomeAssistant) -> None:
+    entry = insights_entry(hass)
+    hass.states.async_set("person.ayse", "home")
+    hass.states.async_set("person.guest", "not_home")
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "init"
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_EXCLUDED_PERSONS: ["person.guest"]}
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options == {CONF_EXCLUDED_PERSONS: ["person.guest"]}
+
+
+async def test_options_flow_can_clear_the_list(hass: HomeAssistant) -> None:
+    """Emptying the selector must not bring the old exclusions back."""
+    entry = insights_entry(hass)
+    hass.config_entries.async_update_entry(
+        entry, options={CONF_EXCLUDED_PERSONS: ["person.guest"]}
+    )
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {})
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options == {CONF_EXCLUDED_PERSONS: []}

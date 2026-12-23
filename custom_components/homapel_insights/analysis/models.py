@@ -15,9 +15,11 @@ from datetime import datetime
 class OnEvent:
     """A single 'on' interval for an entity.
 
-    `manual` marks user-initiated changes (vs automation-triggered) — the
-    collector sets it from the recorder's stored context; defaults True until
-    Phase 1.5 wires context parsing.
+    `manual` marks an interval a person started (vs a Home Assistant automation
+    or script) — the collector reads it from the context the recorder stored
+    with the state change (`analysis.origin`). None means "not known": the
+    interval began before the window, or the context could not be read. It is
+    never guessed.
 
     `away` marks an interval where the home was unoccupied for the majority of
     its span (the collector sets it from the occupancy timeline); defaults False
@@ -26,7 +28,7 @@ class OnEvent:
 
     start: datetime
     duration_s: float
-    manual: bool = True
+    manual: bool | None = None
     away: bool = False
 
 

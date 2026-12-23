@@ -33,6 +33,7 @@ API_KEY = "laris_key_1"
 CLOUD_BASE_URL = "https://insights.test"
 OBSERVATIONS_URL = f"{CLOUD_BASE_URL}/v1/insights/observations"
 FEEDBACK_URL = f"{CLOUD_BASE_URL}/v1/insights/feedback"
+INVENTORY_URL = f"{CLOUD_BASE_URL}/v1/insights/inventory"
 SUGGESTION_ID = "0f1c0d2e-0000-0000-0000-000000000001"
 
 
@@ -167,3 +168,45 @@ async def test_a_foreign_suggestion_is_not_a_subscription_problem(
     await uploader.send_feedback(SUGGESTION_ID, FEEDBACK_ACCEPTED)
 
     assert not_active_issue(hass, entry) is None
+
+
+# --- inventory (LARIS_SITUATIONS_SPEC.md §4 A1) -------------------------------
+
+
+async def test_inventory_upload_returns_the_cloud_status(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, uploader: InsightsUploader
+) -> None:
+    aioclient_mock.post(INVENTORY_URL, json={"schema_version": 3, "status": "unchanged"})
+    body = {"schema_version": 3, "inventory_hash": "abc", "entities": []}
+
+    assert await uploader.upload_inventory(body) == "unchanged"
+
+    assert aioclient_mock.mock_calls[0][2] == body
+    assert aioclient_mock.mock_calls[0][3]["Authorization"] == f"Bearer {API_KEY}"
+
+
+@pytest.mark.parametrize("status", [404, 500])
+async def test_a_failed_inventory_upload_reports_nothing_sent(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    uploader: InsightsUploader,
+    entry: MockConfigEntry,
+    status: int,
+) -> None:
+    aioclient_mock.post(INVENTORY_URL, status=status, json={})
+
+    assert await uploader.upload_inventory({"schema_version": 3}) is None
+    # Neither a missing route nor a server error is a subscription problem.
+    assert not_active_issue(hass, entry) is None
+
+
+async def test_inventory_403_raises_the_subscription_issue(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    uploader: InsightsUploader,
+    entry: MockConfigEntry,
+) -> None:
+    aioclient_mock.post(INVENTORY_URL, status=403, json=error("unit_not_active"))
+
+    assert await uploader.upload_inventory({"schema_version": 3}) is None
+    assert not_active_issue(hass, entry) is not None

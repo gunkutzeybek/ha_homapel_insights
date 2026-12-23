@@ -1,4 +1,4 @@
-"""Signed upload of aggregated observations to the cloud ingest API.
+"""Signed calls to the cloud ingest API: observations, feedback, inventory.
 
 Pull model: the POST response carries this unit's pending suggestions (decision
 #5), which the caller delivers as HA notifications. Phase 0 keeps retry/offline
@@ -13,6 +13,9 @@ surfaced instead of logged:
   `unit_not_active` repair issue pointing at the dashboard.
 
 Both are cleared by the next successful call.
+
+The observation and feedback routes speak wire version 2; the Laris Situations
+routes (the inventory here) are version 3 — see `const.py`.
 """
 
 from __future__ import annotations
@@ -143,3 +146,28 @@ class InsightsUploader:
                     self._clear_auth_issues()
         except (ClientError, TimeoutError) as err:
             _LOGGER.warning("insights feedback error: %s", err)
+
+    async def upload_inventory(self, body: dict) -> str | None:
+        """POST the home's inventory (LARIS_SITUATIONS_SPEC.md §4 A1).
+
+        Returns the cloud's `status` (`unchanged` | `queued`), or None when the
+        upload did not go through — the caller retries on the next poll.
+        """
+        url = f"{self._base_url}/v1/insights/inventory"
+        headers = {"Authorization": f"Bearer {self._api_key}"}
+        try:
+            async with self._session.post(url, json=body, headers=headers) as resp:
+                if resp.status == 404:
+                    # A cloud that predates Laris Situations has no such route.
+                    _LOGGER.debug("the cloud does not accept inventories yet (HTTP 404)")
+                    return None
+                if resp.status != 200:
+                    await self._handle_error_status(resp)
+                    _LOGGER.warning("inventory upload failed: HTTP %s", resp.status)
+                    return None
+                self._clear_auth_issues()
+                data = await resp.json()
+                return str(data.get("status", "queued"))
+        except (ClientError, TimeoutError) as err:
+            _LOGGER.warning("inventory upload error: %s", err)
+            return None

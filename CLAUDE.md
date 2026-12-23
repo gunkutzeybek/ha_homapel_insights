@@ -43,10 +43,20 @@ Dealers (planned, not built) have no footprint here.
 
 ## 3. Core principles
 
-- **Privacy first.** Aggregate, don't ship raw logs. Explicit whole-home opt-in today; per-entity/area consent is the planned next step. Entity ids are the most specific thing that leaves the home.
+- **Privacy first.** Aggregate, don't ship raw logs. Explicit whole-home opt-in today; per-entity/area consent is the planned next step. Observations carry entity ids only; the **inventory** (Laris Situations, below) also carries entity, device and area *names* — never states, persons, trackers or coordinates. Who is home never leaves the home: the cloud only ever sees the occupancy entity.
 - **Cost is bounded by the edge.** The hourly cadence, the 14-day lookback and the observation shape decide what the cloud LLM ever sees — change them consciously.
 - **Don't be annoying.** Notification volume, snooze and rejection handling are product behaviour, not polish.
-- **Wire contracts are shared.** `const.py`/upload models mirror `laris_insights/app/contracts.py` (`SCHEMA_VERSION = 2`); a change lands in both repos together.
+- **Wire contracts are shared.** `const.py`/upload models mirror `laris_insights/app/contracts.py` (`SCHEMA_VERSION = 2` for observations and feedback); a change lands in both repos together. The Laris Situations routes are `SITUATIONS_SCHEMA_VERSION = 3` and are fixed by the shared spec, not by either repo.
+
+### Laris Situations (in progress)
+
+Besides the 14-day habit analysis, Laris notices what is happening *now* and offers a one-time action. The cross-repo contracts live in **`../proactive_service/plans/LARIS_SITUATIONS_SPEC.md`** (owned by the coordinating session — never edit it from here; a wrong contract is a report). This repo's part, by phase:
+
+| Phase | Edge scope | State |
+|---|---|---|
+| 1 Foundations | `binary_sensor.laris_home_occupied` (spec §5) + the excluded-persons option; collector uses the same rule, device-area fallback, `manual` read from the recorded context; inventory upload (A1) | built |
+| 2 Ask | load + arm situations (A2/A2b), fired → notification → answer (A3/A4), safe-action check (§6) | not started |
+| 3 Act and revoke | local execution in `act`, "Don't do this again", `offer_standing`, A5, `sync_situations` service (A6) | not started |
 
 ---
 
@@ -55,19 +65,30 @@ Dealers (planned, not built) have no footprint here.
 ```
 custom_components/homapel_insights/
   __init__.py        entry setup (opt-in gate → unit_id backfill), hourly poll
-                     (recorder history → analysis → upload → deliver)
+                     (recorder history → analysis → upload → deliver → inventory)
   config_flow.py     user / reauth / reconfigure steps; validates the key, prefills it
-                     from homapel_conversation, keys the entry on unit_id
+                     from homapel_conversation, keys the entry on unit_id. Options flow:
+                     persons left out of the occupancy rule
   voice_api.py       GET /v1/units/status — the cheap key check (agentic_service)
-  uploader.py        POST /v1/insights/observations · POST /v1/insights/feedback (Bearer
-                     api_key); 401 → reauth, 403 → repair issue
-  analysis/          HA-free observation builders (unit-tested via conftest sys.path shim)
+  uploader.py        POST /v1/insights/observations · /feedback (v2) · /inventory (v3)
+                     (Bearer api_key); 401 → reauth, 403 → repair issue
+  collector.py       recorder history → spans; occupancy from persons, device-area
+                     fallback, `manual` from the recorder's context columns
+  binary_sensor.py   binary_sensor.laris_home_occupied (spec §5)
+  household.py       person entities + options → inputs of the occupancy rule
+  inventory.py       registries → A1 body; registry-change debounce, upload timing
+  analysis/          HA-free logic (unit-tested via conftest sys.path shim): rollup,
+                     occupancy timeline, household rule, change origin, privacy,
+                     inventory filter / cap / hash / "is an upload due?"
   delivery.py        mobile-app notifications with translated Accept/Reject actions
   executor.py        on-edge execution of accepted actions
   storage.py         HA Store for local state
   const.py, strings.json, translations/{en,tr}.json, manifest.json (requirements: [])
-tests/test_analyzers.py     HA-free analysis logic
-tests/test_config_flow.py   the flow, on a real HA (pytest-homeassistant-custom-component)
+tests/test_analyzers.py · test_inventory_rules.py     HA-free logic
+tests/test_config_flow.py · test_uploader.py · test_delivery.py · test_collector.py ·
+test_occupancy_entity.py · test_inventory.py
+                            on a real HA (pytest-homeassistant-custom-component);
+                            test_collector.py runs against a real in-memory recorder
 pyproject.toml       ruff (py312, line 100, E,F,I,N,UP,B,SIM) + pytest (asyncio auto) +
                      the `test` extra pinning pytest-homeassistant-custom-component; no mypy
 .github/workflows/validate.yml   hacs/action + hassfest + ruff/pytest
@@ -97,4 +118,7 @@ Dev install: copy `custom_components/homapel_insights/` into HA's `config/custom
 
 - `manifest.json` `issue_tracker`/`documentation` point at `github.com/homapel/homapel_insights` / `homapel.com` — make sure they match the repo customers actually install from before a HACS store submission.
 - Validating a key means talking to `agentic_service` (`/v1/units/status`), not to `laris_insights` — the ingest API has no validation endpoint, so an entry carries two endpoints: `cloud_base_url` (uploads) and `voice_api_base` (key checks).
+- **`manual` leans on recorder internals.** Recorder history states carry an empty context, so `collector._read_change_origins` reads `States.context_user_id_bin` / `context_parent_id_bin` itself (lazy import, any failure → `manual` is left out of the upload, never guessed). If a Home Assistant release moves those columns, `tests/test_collector.py` is what goes red.
+- **Occupancy entity id.** The entity asks for `binary_sensor.laris_home_occupied`, but the registry may hand out another id (clash, rename). Never hardcode it in a contract: the inventory reports the real id in `home.occupancy_entity`.
+- **Inventory hash** covers `language`, `timezone`, `home` and `entities` — not `ha_version` / `integration_version`, so a Home Assistant update does not cost a profile run. It is built from the registries only (not from states), so it does not flap while integrations load.
 - `proactive_service/PROACTIVE_INSIGHTS_PLAN.md` describes edge-side deterministic analyzers producing verdicts; the shipped design ships observation windows and lets the cloud decide. Where they disagree, the code wins.

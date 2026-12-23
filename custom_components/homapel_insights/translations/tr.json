@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Laris Insights",
-        "description": "Laris evinizi yerelde analiz eder; buluta yalnızca özetlenmiş gözlemler gider ve hangi önerinin gösterileceğine bulut karar verir. Laris panelinizdeki API anahtarını yapıştırın ({dashboard_url}) — Homapel Conversation entegrasyonuna verdiğiniz anahtarın aynısı.",
+        "description": "Laris evinizi yerelde analiz eder; buluta yalnızca özetlenmiş gözlemler gider ve hangi önerinin gösterileceğine bulut karar verir. Laris evinizde neler yapabileceğini bilsin diye cihazlarınızın listesi de gönderilir: adları, odaları, türleri ve modelleri — evde kimin olduğu asla gönderilmez. Laris panelinizdeki API anahtarını yapıştırın ({dashboard_url}) — Homapel Conversation entegrasyonuna verdiğiniz anahtarın aynısı.",
         "data": {
           "api_key": "Laris API anahtarı",
           "cloud_base_url": "Insights adresi",
@@ -51,6 +51,27 @@
       "unit_mismatch": "Bu API anahtarı başka bir Laris ünitesine ait.",
       "reauth_successful": "API anahtarı güncellendi.",
       "reconfigure_successful": "Adresler güncellendi."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Hane",
+        "description": "Laris evde biri olup olmadığını Home Assistant kişilerinizden anlar: cihaz takipçisi olan en az bir kişi evdeyse ev dolu sayılır. Sayılmaması gereken kişileri çıkarın — telefonu olmayan bir çocuk, bir misafir ya da takipçisi güvenilir olmayan biri.",
+        "data": {
+          "excluded_persons": "Hariç tutulacak kişiler"
+        },
+        "data_description": {
+          "excluded_persons": "Laris evin boş olup olmadığını hesaplarken bu kişileri dikkate almaz. Cihaz takipçisi olmayan kişiler zaten hiç sayılmaz."
+        }
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "home_occupied": {
+        "name": "Laris ev dolu"
+      }
     }
   },
   "issues": {

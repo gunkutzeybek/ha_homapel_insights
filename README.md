@@ -56,14 +56,33 @@ custom-repository step goes away.
 
 - **On/off behaviour**: `light`, `switch`, `fan`, `climate`, `cover`,
   `media_player` — aggregated into on-intervals, not raw state logs.
-- **Occupancy context**: a home-vs-away timeline built from `person` /
-  `device_tracker`, used only to tag each on-interval with an `away` flag
-  (silent when the home has no trackers).
+- **Who started it**: each on-interval is tagged `manual` when a person started
+  it rather than a Home Assistant automation or script (left out when that is
+  not known).
+- **Occupancy context**: a home-vs-away timeline built from your `person`
+  entities, used only to tag each on-interval with an `away` flag (silent when
+  no person has a device tracker). Raw `device_tracker`s are never used.
 - **Energy context**: per-entity kWh totals from sibling energy sensors on the
   same device.
+- **Inventory** (Laris Situations): what your home *has* — for each light,
+  switch, climate, cover, media player, lock, vacuum… and each motion, door,
+  temperature or similar sensor: its entity id, name, room, type, the device's
+  manufacturer and model, and the states it can be in. Sent when your devices
+  change, at most once a day otherwise. It never contains states, persons,
+  trackers, coordinates, or the sensors of a tracked phone.
 
-Entity ids are the most specific thing that leaves the house. Per-entity and
+Device and room **names** leave the house with the inventory (the cloud cannot
+tell an iron from a lamp without them); who is home never does. Per-entity and
 per-area consent is the planned next step; today consent is whole-home.
+
+## Home occupancy
+
+The integration provides `binary_sensor.laris_home_occupied`: `on` while at
+least one person with a device tracker is home, `off` when all of them are away,
+`unavailable` when nobody can be counted. It is computed locally and you can use
+it in your own automations. To leave someone out (a child without a phone, a
+guest), open the integration's **Configure** dialog and pick them under
+*Persons to leave out*.
 
 ## Wire contract
 
@@ -73,7 +92,13 @@ per-area consent is the planned next step; today consent is whole-home.
   response carries this unit's pending suggestions.
 - `POST /v1/insights/feedback` — accepted / rejected / snoozed.
 
-Both authenticate with `Authorization: Bearer <api_key>`.
+`schema_version: 3` — Laris Situations, Contract A of
+`../proactive_service/plans/LARIS_SITUATIONS_SPEC.md`:
+
+- `POST /v1/insights/inventory` — the home's inventory (A1).
+
+All authenticate with `Authorization: Bearer <api_key>`. The two existing routes
+stay on version 2.
 
 ## Install (dev / manual)
 

@@ -42,10 +42,28 @@ ISSUE_UNIT_NOT_ACTIVE = "unit_not_active"
 # streaming is deferred to a later safety allowlist.
 DEFAULT_POLL_INTERVAL = timedelta(hours=1)
 
-# Wire contract version (must match the cloud's app.contracts.SCHEMA_VERSION).
+# Wire contract version of the EXISTING routes (observations, feedback). Must
+# match the cloud's app.contracts.SCHEMA_VERSION.
 # v2: edge ships aggregated EntityWindow observations (ObservationUploadRequest);
 # the cloud LLM does the deciding. v1 shipped edge-computed CandidateSignals.
+# These routes stay on v2: a cloud that predates Laris Situations rejects
+# anything else, and the cloud keeps accepting v2 while the fleet updates.
 SCHEMA_VERSION = 2
+# Wire contract version of the Laris Situations routes (inventory, situations…)
+# — LARIS_SITUATIONS_SPEC.md §4, Contract A. Those routes are v3 only.
+SITUATIONS_SCHEMA_VERSION = 3
+
+# Options (options flow). Persons left out of the household occupancy rule.
+CONF_EXCLUDED_PERSONS = "excluded_persons"
+
+# The occupancy entity this integration provides (spec §5): `on` while at least
+# one counted person is home, `unavailable` when nobody is counted. The entity
+# registry may hand out another id (a clash, a rename); the inventory always
+# reports the real one.
+OCCUPANCY_ENTITY_ID = "binary_sensor.laris_home_occupied"
+OCCUPANCY_TRANSLATION_KEY = "home_occupied"
+# Sent to the occupancy entity when the excluded-person option changes.
+SIGNAL_OPTIONS_UPDATED = f"{DOMAIN}_options_updated_{{entry_id}}"
 
 # Service exposed for end-to-end verification: craft + upload one observation.
 SERVICE_UPLOAD_TEST_SIGNAL = "upload_test_signal"

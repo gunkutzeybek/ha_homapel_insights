@@ -5,6 +5,10 @@ privacy minimization → upload aggregated observations → deliver any returned
 suggestions as notifications. The edge is the senses, not the brain: it ships
 aggregated observations, never raw telemetry and never edge-side verdicts. The
 cloud LLM does all the deciding.
+
+Laris Situations (LARIS_SITUATIONS_SPEC.md) adds two foundations on top: the
+`binary_sensor.laris_home_occupied` entity (household occupancy from `person`
+entities) and the inventory upload (what the home has, sent when it changes).
 """
 
 from __future__ import annotations
@@ -14,11 +18,14 @@ from datetime import timedelta
 
 from aiohttp import ClientSession
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import Platform
 from homeassistant.core import Event, HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 
 from .analysis.privacy import apply_privacy
@@ -41,10 +48,13 @@ from .const import (
     FEEDBACK_REJECTED,
     ISSUE_UNIT_NOT_ACTIVE,
     SERVICE_UPLOAD_TEST_SIGNAL,
+    SIGNAL_OPTIONS_UPDATED,
 )
 from .contracts import build_observation_upload_request, build_observation_window
 from .delivery import deliver_suggestions
 from .executor import execute_accepted_action
+from .household import excluded_persons
+from .inventory import InventoryReporter
 from .storage import InsightsStore
 from .uploader import InsightsUploader
 from .voice_api import VoiceApiError, VoiceAuthError, async_get_unit_status
@@ -55,6 +65,8 @@ _LOGGER = logging.getLogger(__name__)
 # tick doesn't lose coverage; the cloud upserts one row per entity, so the
 # overlapping re-uploads self-dedupe.
 _HISTORY_LOOKBACK = timedelta(days=14)
+
+PLATFORMS = [Platform.BINARY_SENSOR]
 
 
 async def _async_ensure_unit_id(
@@ -105,6 +117,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     store = InsightsStore(hass, entry.entry_id)
     await store.load()
+    integration = await async_get_integration(hass, DOMAIN)
+    inventory = InventoryReporter(hass, entry, uploader, store, str(integration.version))
 
     def _to_observations(result) -> list[dict]:  # noqa: ANN001 — CollectionResult
         observations = [build_observation_window(w) for w in result.windows]
@@ -117,7 +131,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         # 2. Collect → roll up → minimize → upload aggregated observations.
         try:
-            result = await collect_windows(hass, _HISTORY_LOOKBACK)
+            result = await collect_windows(hass, _HISTORY_LOOKBACK, excluded_persons(entry))
             request = build_observation_upload_request(
                 window_start=result.window_start,
                 window_end=result.window_end,
@@ -141,6 +155,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         store.last_run = dt_util.utcnow().isoformat()
         await store.save()
+
+        # 3. Keep the cloud's inventory current (retry / catch-up / daily copy).
+        await inventory.async_poll()
 
     async def _on_notification_action(event: Event) -> None:
         # A Companion-app Accept/Reject button was tapped. Decode it, run the
@@ -196,6 +213,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await deliver_suggestions(hass, store, suggestions)
         await store.save()
 
+    async def _on_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
+        # The excluded-person option changed: the occupancy entity recomputes
+        # now, and the inventory's `occupancy_available` may have flipped. No
+        # reload — reauth/reconfigure reload the entry themselves.
+        async_dispatcher_send(hass, SIGNAL_OPTIONS_UPDATED.format(entry_id=entry.entry_id))
+        inventory.async_schedule_change()
+
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(entry.add_update_listener(_on_options_updated))
+    inventory.async_start()
+
     cancel = async_track_time_interval(hass, _poll, DEFAULT_POLL_INTERVAL)
     cancel_action = hass.bus.async_listen(
         EVENT_MOBILE_APP_NOTIFICATION_ACTION, _on_notification_action
@@ -204,6 +232,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {
         "uploader": uploader,
         "store": store,
+        "inventory": inventory,
         "cancel_poll": cancel,
         "cancel_action": cancel_action,
     }
@@ -218,11 +247,15 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
     data = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     if data and (cancel := data.get("cancel_poll")):
         cancel()
     if data and (cancel_action := data.get("cancel_action")):
         cancel_action()
+    if data and (inventory := data.get("inventory")):
+        inventory.async_stop()
     if not hass.data.get(DOMAIN):
         hass.services.async_remove(DOMAIN, SERVICE_UPLOAD_TEST_SIGNAL)
     return True
