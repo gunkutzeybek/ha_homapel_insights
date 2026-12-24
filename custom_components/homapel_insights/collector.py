@@ -4,9 +4,14 @@ Reads significant state history for the analyzed domains and reconstructs
 `StateSpan`s, then hands them to the pure rollup. Also builds two context
 streams shipped with each observation so the cloud LLM can reason about them:
 
-* an occupancy timeline (from `person`/`device_tracker` history) → each on-event
+* an occupancy timeline (from the history of the household's `person` entities,
+  the same rule as `binary_sensor.laris_home_occupied` — spec §5) → each on-event
   is tagged `away` when the home was empty for the majority of its span;
 * per-entity energy totals (from sibling kWh sensors on the same device).
+
+Each on-event is also tagged `manual` (a person started it, not an automation).
+The history API returns states without their context, so that comes from a
+second, narrow read of the recorder's context columns (`_read_change_origins`).
 
 Periodic-only for MVP (the plan's recommendation); live streaming is deferred to
 a later safety allowlist.
@@ -21,12 +26,16 @@ from typing import TYPE_CHECKING
 
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.history import get_significant_states
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
+from .analysis.household import tracked_person_ids
 from .analysis.models import EntityWindow
-from .analysis.occupancy import OccupancyTimeline, build_occupancy
+from .analysis.occupancy import OccupancyTimeline, build_occupancy, presence_intervals
+from .analysis.origin import ChangeOrigins
 from .analysis.rollup import StateSpan, build_windows
+from .household import person_snapshots
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant, State
@@ -40,7 +49,7 @@ class CollectionResult:
 
     `window_start`/`window_end` bound the lookback this tick covered.
     `had_presence_data` is the OccupancyTimeline's `has_data` — whether any
-    presence history existed, so the cloud can read absent "away" tags correctly.
+    tracked person had history, so the cloud can read absent "away" tags correctly.
     """
 
     windows: list[EntityWindow] = field(default_factory=list)
@@ -52,11 +61,9 @@ class CollectionResult:
 # separately as a context stream (see _collect_energy).
 ANALYZED_DOMAINS = {"light", "switch", "fan", "climate", "cover", "media_player"}
 
-# Domains that signal "someone is home".
-PRESENCE_DOMAINS = {"person", "device_tracker"}
-
-# Recorder state that means a tracker is at home.
-_PRESENT_STATE = "home"
+# Context rows are read in chunks so the IN (...) list stays well under SQLite's
+# bound-variable limit on any install.
+_ORIGIN_CHUNK = 500
 
 # Energy sensor units we know how to total (cumulative meters).
 _ENERGY_UNITS = {"kWh": 1.0, "Wh": 0.001}
@@ -70,57 +77,170 @@ def _entities_in_domains(hass: HomeAssistant, domains: set[str]) -> list[str]:
     ]
 
 
+def entity_area_id(
+    entry: er.RegistryEntry | None, device_registry: dr.DeviceRegistry
+) -> str | None:
+    """An entity's area: its own, else the area of the device it belongs to.
+
+    Most entities are placed through their device and carry no area of their
+    own, so reading only the entity's `area_id` loses the room for most of a home.
+    """
+    if entry is None:
+        return None
+    if entry.area_id:
+        return entry.area_id
+    if entry.device_id and (device := device_registry.async_get(entry.device_id)):
+        return device.area_id
+    return None
+
+
 def _area_map(hass: HomeAssistant, entity_ids: list[str]) -> dict[str, str]:
     registry = er.async_get(hass)
+    device_registry = dr.async_get(hass)
     out: dict[str, str] = {}
     for entity_id in entity_ids:
-        entry = registry.async_get(entity_id)
-        if entry and entry.area_id:
-            out[entity_id] = entry.area_id
+        if area_id := entity_area_id(registry.async_get(entity_id), device_registry):
+            out[entity_id] = area_id
     return out
 
 
-def _states_to_spans(entity_id: str, states: list[State], end_ts) -> list[StateSpan]:  # noqa: ANN001
-    spans: list[StateSpan] = []
-    for i, st in enumerate(states):
+def _state_spans(states: list[State], end_ts) -> list[tuple]:  # noqa: ANN001
+    """(state, start, end) for each contiguous stretch one entity held a state.
+
+    Consecutive rows with the same state are one stretch: for some domains
+    (climate, humidifier, water heater…) the history API also returns
+    attribute-only updates, and a thermostat reporting a new temperature has not
+    been switched on again.
+    """
+    spans: list[tuple] = []
+    for st in states:
         start = getattr(st, "last_changed", None)
         if start is None:
             continue
-        nxt = states[i + 1].last_changed if i + 1 < len(states) else end_ts
-        context = getattr(st, "context", None)
-        manual = bool(context and getattr(context, "user_id", None))
-        spans.append(
-            StateSpan(entity_id=entity_id, state=st.state, start=start, end=nxt, manual=manual)
-        )
+        state = str(st.state)
+        if spans and spans[-1][0] == state:
+            continue
+        if spans:
+            previous_state, previous_start, _ = spans[-1]
+            spans[-1] = (previous_state, previous_start, start)
+        spans.append((state, start, end_ts))
     return spans
 
 
-def _present_intervals(states: list[State], end_ts) -> list[tuple]:  # noqa: ANN001
-    """Intervals during which a single tracker reported 'home'."""
-    intervals: list[tuple] = []
-    for i, st in enumerate(states):
-        start = getattr(st, "last_changed", None)
-        if start is None:
-            continue
-        nxt = states[i + 1].last_changed if i + 1 < len(states) else end_ts
-        if str(st.state).lower() == _PRESENT_STATE:
-            intervals.append((start, nxt))
-    return intervals
+def _states_to_spans(
+    entity_id: str,
+    states: list[State],
+    end_ts,  # noqa: ANN001
+    origins: ChangeOrigins | None = None,
+) -> list[StateSpan]:
+    return [
+        StateSpan(
+            entity_id=entity_id,
+            state=state,
+            start=start,
+            end=end,
+            # `manual` is looked up, not read off the state: recorder history
+            # states carry an empty context. Unknown stays None.
+            manual=origins.lookup(entity_id, start) if origins is not None else None,
+        )
+        for state, start, end in _state_spans(states, end_ts)
+    ]
 
 
 def _build_occupancy(
-    history: dict, presence_ids: list[str], end  # noqa: ANN001
+    history: dict, person_ids: list[str], end  # noqa: ANN001
 ) -> OccupancyTimeline:
-    if not presence_ids:
+    """The home-vs-away timeline of the tracked persons (spec §5)."""
+    if not person_ids:
         return build_occupancy([], has_data=False)
-    intervals: list[tuple] = []
-    seen_data = False
-    for entity_id in presence_ids:
-        states = history.get(entity_id, [])
-        if states:
-            seen_data = True
-        intervals.extend(_present_intervals(states, end))
-    return build_occupancy(intervals, has_data=seen_data)
+    home: list[tuple] = []
+    known: list[tuple] = []
+    for entity_id in person_ids:
+        person_home, person_known = presence_intervals(
+            _state_spans(history.get(entity_id, []), end)
+        )
+        home.extend(person_home)
+        known.extend(person_known)
+    return build_occupancy(home, has_data=bool(known), known_intervals=known)
+
+
+def _read_change_origins(
+    hass: HomeAssistant, start: datetime, end: datetime, entity_ids: list[str]
+) -> ChangeOrigins:
+    """Read who started each state change of `entity_ids` (recorder executor).
+
+    The recorder stores the context of every state change (`context_user_id_bin`,
+    `context_parent_id_bin`) but its history API drops it, so this reads those two
+    columns directly — only for rows that are a real state change, only as
+    "set / not set". It leans on the recorder's table layout, which is not a
+    public API; the caller treats any failure as "origin unknown".
+    """
+    # Imported here, not at module level: if a future Home Assistant moves these
+    # internals, only this lookup fails — not the whole integration.
+    from homeassistant.components.recorder.db_schema import States
+    from homeassistant.components.recorder.util import session_scope
+    from sqlalchemy import select
+
+    origins = ChangeOrigins()
+    start_ts = start.timestamp()
+    end_ts = end.timestamp()
+    with session_scope(hass=hass, read_only=True) as session:
+        metadata = get_instance(hass).states_meta_manager.get_many(entity_ids, session, False)
+        entity_by_metadata_id = {
+            metadata_id: entity_id
+            for entity_id, metadata_id in metadata.items()
+            if metadata_id is not None
+        }
+        metadata_ids = list(entity_by_metadata_id)
+        for offset in range(0, len(metadata_ids), _ORIGIN_CHUNK):
+            stmt = (
+                select(
+                    States.metadata_id,
+                    States.last_updated_ts,
+                    States.context_user_id_bin.is_not(None),
+                    States.context_parent_id_bin.is_not(None),
+                )
+                .where(States.metadata_id.in_(metadata_ids[offset : offset + _ORIGIN_CHUNK]))
+                .where(States.last_updated_ts > start_ts)
+                .where(States.last_updated_ts < end_ts)
+                # A row whose last_changed differs from its last_updated is an
+                # attribute-only update, not a change of state.
+                .where(
+                    States.last_changed_ts.is_(None)
+                    | (States.last_changed_ts == States.last_updated_ts)
+                )
+            )
+            for metadata_id, updated_ts, has_user, has_parent in session.execute(stmt):
+                if updated_ts is None:
+                    continue
+                origins.add(
+                    entity_by_metadata_id[metadata_id],
+                    updated_ts,
+                    has_user=bool(has_user),
+                    has_parent=bool(has_parent),
+                )
+    return origins
+
+
+def _read_history(
+    hass: HomeAssistant,
+    start: datetime,
+    end: datetime,
+    history_ids: list[str],
+    origin_ids: list[str],
+) -> tuple[dict, ChangeOrigins | None]:
+    """One trip to the recorder executor: the history, then the change origins."""
+    history = get_significant_states(hass, start, end, history_ids)
+    try:
+        origins = _read_change_origins(hass, start, end, origin_ids)
+    except Exception:  # a recorder schema this code does not know
+        _LOGGER.warning(
+            "could not read state-change origins from the recorder; on-events "
+            "are uploaded without the manual flag",
+            exc_info=_LOGGER.isEnabledFor(logging.DEBUG),
+        )
+        origins = None
+    return history, origins
 
 
 def _energy_sensor_ids(hass: HomeAssistant) -> dict[str, float]:
@@ -196,7 +316,11 @@ def _apply_context(
             )
 
 
-async def collect_windows(hass: HomeAssistant, lookback: timedelta) -> CollectionResult:
+async def collect_windows(
+    hass: HomeAssistant,
+    lookback: timedelta,
+    excluded_persons: frozenset[str] = frozenset(),
+) -> CollectionResult:
     end = dt_util.utcnow()
     start = end - lookback
 
@@ -205,28 +329,28 @@ async def collect_windows(hass: HomeAssistant, lookback: timedelta) -> Collectio
     if not entity_ids:
         return CollectionResult([], start, end, False)
     area_map = _area_map(hass, entity_ids)
-    presence_ids = _entities_in_domains(hass, PRESENCE_DOMAINS)
+    person_ids = tracked_person_ids(person_snapshots(hass), excluded_persons)
     energy_scale = _energy_sensor_ids(hass)
     energy_map = _device_energy_map(hass, entity_ids, energy_scale)
 
     history_ids = sorted(
         set(entity_ids)
-        | set(presence_ids)
+        | set(person_ids)
         | {sid for ids in energy_map.values() for sid in ids}
     )
 
     # Single batched recorder read on the recorder executor.
-    history = await get_instance(hass).async_add_executor_job(
-        get_significant_states, hass, start, end, history_ids
+    history, origins = await get_instance(hass).async_add_executor_job(
+        _read_history, hass, start, end, history_ids, entity_ids
     )
 
     # Pure processing back on the loop.
     spans: list[StateSpan] = []
     for entity_id in entity_ids:
-        spans.extend(_states_to_spans(entity_id, history.get(entity_id, []), end))
+        spans.extend(_states_to_spans(entity_id, history.get(entity_id, []), end, origins))
     windows = build_windows(spans, area_map)
 
-    occupancy = _build_occupancy(history, presence_ids, end)
+    occupancy = _build_occupancy(history, person_ids, end)
     energy_by_entity = _collect_energy(history, energy_map, energy_scale)
     _apply_context(windows, occupancy, energy_by_entity)
     return CollectionResult(windows, start, end, occupancy.has_data)

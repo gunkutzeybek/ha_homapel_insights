@@ -11,6 +11,10 @@ which changes on every rotation.
 
 Per-area / per-entity exclusions are deferred to a later phase; consent is a
 single whole-home toggle, and it is checked before anything leaves the house.
+
+The options flow holds the one household setting: which `person` entities are
+left out of the occupancy rule (LARIS_SITUATIONS_SPEC.md §5) — a child without a
+phone, a guest account, a person whose tracker is unreliable.
 """
 
 from __future__ import annotations
@@ -20,13 +24,20 @@ from collections.abc import Mapping
 from typing import Any
 
 import voluptuous as vol
-from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import (
     CONF_API_KEY,
     CONF_CLOUD_BASE_URL,
+    CONF_EXCLUDED_PERSONS,
     CONF_OPT_IN,
     CONF_UNIT_ID,
     CONF_VOICE_API_BASE,
@@ -60,6 +71,11 @@ def async_voice_entry(hass: HomeAssistant) -> ConfigEntry | None:
 
 class HomapelInsightsConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
+        return LarisInsightsOptionsFlow()
 
     @property
     def _placeholders(self) -> dict[str, str]:
@@ -242,3 +258,32 @@ class HomapelInsightsConfigFlow(ConfigFlow, domain=DOMAIN):
             errors=errors,
             description_placeholders=self._placeholders,
         )
+
+
+class LarisInsightsOptionsFlow(OptionsFlow):
+    """Household settings: who is left out of the occupancy rule."""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        if user_input is not None:
+            # An emptied selector comes back without the key at all.
+            return self.async_create_entry(
+                data={CONF_EXCLUDED_PERSONS: list(user_input.get(CONF_EXCLUDED_PERSONS, []))}
+            )
+
+        # `self.handler` is the entry id in an options flow on every HA version.
+        entry = self.hass.config_entries.async_get_entry(self.handler)
+        current = list(entry.options.get(CONF_EXCLUDED_PERSONS, [])) if entry else []
+        schema = vol.Schema(
+            {
+                # A suggested value, not a default: a default would come back
+                # whenever the customer clears the list.
+                vol.Optional(
+                    CONF_EXCLUDED_PERSONS, description={"suggested_value": current}
+                ): selector.EntitySelector(
+                    selector.EntitySelectorConfig(domain="person", multiple=True)
+                )
+            }
+        )
+        return self.async_show_form(step_id="init", data_schema=schema)

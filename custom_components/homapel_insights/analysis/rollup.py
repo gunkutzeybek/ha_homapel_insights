@@ -23,7 +23,8 @@ class StateSpan:
     state: str
     start: datetime
     end: datetime
-    manual: bool = True
+    # Started by a person rather than an automation; None = not known.
+    manual: bool | None = None
 
     @property
     def domain(self) -> str:

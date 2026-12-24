@@ -34,3 +34,9 @@ upload_test_signal:
         number:
           min: 0
           mode: box
+
+sync_situations:
+  name: Sync situations
+  description: >-
+    Fetch this home's Laris situations from the cloud now, instead of at the
+    next hourly check. Takes no arguments.

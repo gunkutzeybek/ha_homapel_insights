@@ -42,13 +42,33 @@ ISSUE_UNIT_NOT_ACTIVE = "unit_not_active"
 # streaming is deferred to a later safety allowlist.
 DEFAULT_POLL_INTERVAL = timedelta(hours=1)
 
-# Wire contract version (must match the cloud's app.contracts.SCHEMA_VERSION).
+# Wire contract version of the EXISTING routes (observations, feedback). Must
+# match the cloud's app.contracts.SCHEMA_VERSION.
 # v2: edge ships aggregated EntityWindow observations (ObservationUploadRequest);
 # the cloud LLM does the deciding. v1 shipped edge-computed CandidateSignals.
+# These routes stay on v2: a cloud that predates Laris Situations rejects
+# anything else, and the cloud keeps accepting v2 while the fleet updates.
 SCHEMA_VERSION = 2
+# Wire contract version of the Laris Situations routes (inventory, situations…)
+# — LARIS_SITUATIONS_SPEC.md §4, Contract A. Those routes are v3 only.
+SITUATIONS_SCHEMA_VERSION = 3
+
+# Options (options flow). Persons left out of the household occupancy rule.
+CONF_EXCLUDED_PERSONS = "excluded_persons"
+
+# The occupancy entity this integration provides (spec §5): `on` while at least
+# one counted person is home, `unavailable` when nobody is counted. The entity
+# registry may hand out another id (a clash, a rename); the inventory always
+# reports the real one.
+OCCUPANCY_ENTITY_ID = "binary_sensor.laris_home_occupied"
+OCCUPANCY_TRANSLATION_KEY = "home_occupied"
+# Sent to the occupancy entity when the excluded-person option changes.
+SIGNAL_OPTIONS_UPDATED = f"{DOMAIN}_options_updated_{{entry_id}}"
 
 # Service exposed for end-to-end verification: craft + upload one observation.
 SERVICE_UPLOAD_TEST_SIGNAL = "upload_test_signal"
+# Spec A6: fetch the situations now (called by the voice service after a change).
+SERVICE_SYNC_SITUATIONS = "sync_situations"
 
 # Actionable notification wiring (mobile-app Companion only).
 # Buttons fire this event when tapped; the encoded action string carries the
@@ -60,6 +80,19 @@ ACTION_SEPARATOR = "::"
 # Button verb tokens embedded in the action string (what the user tapped).
 BTN_ACCEPT = "accept"
 BTN_REJECT = "reject"
+
+# Laris Situations asks use their own verbs and carry the cloud's event id:
+# "homapel_insights__sit_yes::<event_id>".
+BTN_SITUATION_YES = "sit_yes"
+BTN_SITUATION_NO = "sit_no"
+SITUATION_VERBS = frozenset({BTN_SITUATION_YES, BTN_SITUATION_NO})
+# Buttons that change a situation's mode (A5) carry the situation id instead:
+#   "Don't do this again" under an `acted` notice, and Yes / No under the
+#   follow-up "Shall I do this without asking from now on?".
+BTN_SITUATION_STOP = "sit_stop"
+BTN_SITUATION_ALWAYS = "sit_always"
+BTN_SITUATION_KEEP = "sit_keep"
+SITUATION_MODE_VERBS = frozenset({BTN_SITUATION_STOP, BTN_SITUATION_ALWAYS, BTN_SITUATION_KEEP})
 
 # Feedback verbs sent to the cloud /feedback endpoint. These MUST match the
 # cloud's FeedbackActionLiteral (app/contracts.py): accepted | rejected | snoozed.
@@ -89,3 +122,21 @@ BTN_REJECT_TRANSLATION_KEY = "notification_reject"
 # Used only if the translation cache has nothing (never in a normal HA).
 BTN_ACCEPT_FALLBACK = "Evet"
 BTN_REJECT_FALLBACK = "Hayır"
+
+# Texts the edge itself says about a situation (the ask text is the cloud's).
+SITUATION_PASSED_TRANSLATION_KEY = "situation_passed"
+SITUATION_FAILED_TRANSLATION_KEY = "situation_failed"
+SITUATION_PASSED_FALLBACK = "Sorduğumdan beri durum değişti, bir şey yapmadım."
+SITUATION_FAILED_FALLBACK = "Bunu yapamadım."
+# (translation key, fallback) of the texts around a standing permission.
+SITUATION_STOP_LABEL = ("situation_stop", "Bir daha yapma")
+SITUATION_STANDING_QUESTION = (
+    "situation_standing_question",
+    "Bundan sonra bunu sormadan yapayım mı?",
+)
+SITUATION_STANDING_ON = ("situation_standing_on", "Tamam, bundan sonra sormadan yapacağım.")
+SITUATION_STANDING_OFF = ("situation_standing_off", "Tamam, bundan sonra önce soracağım.")
+SITUATION_STANDING_REFUSED = (
+    "situation_standing_refused",
+    "Bunu sormadan yapmama izin yok, sormaya devam edeceğim.",
+)

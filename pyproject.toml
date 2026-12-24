@@ -4,7 +4,7 @@
 # integration ships as custom_components/ via HACS.
 [project]
 name = "laris-insights-edge"
-version = "0.4.0"
+version = "0.5.0"
 description = "Home Assistant custom integration - the edge half of the Laris proactive layer"
 requires-python = ">=3.13"
 

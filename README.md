@@ -56,14 +56,68 @@ custom-repository step goes away.
 
 - **On/off behaviour**: `light`, `switch`, `fan`, `climate`, `cover`,
   `media_player` — aggregated into on-intervals, not raw state logs.
-- **Occupancy context**: a home-vs-away timeline built from `person` /
-  `device_tracker`, used only to tag each on-interval with an `away` flag
-  (silent when the home has no trackers).
+- **Who started it**: each on-interval is tagged `manual` when a person started
+  it rather than a Home Assistant automation or script (left out when that is
+  not known).
+- **Occupancy context**: a home-vs-away timeline built from your `person`
+  entities, used only to tag each on-interval with an `away` flag (silent when
+  no person has a device tracker). Raw `device_tracker`s are never used.
 - **Energy context**: per-entity kWh totals from sibling energy sensors on the
   same device.
+- **Inventory** (Laris Situations): what your home *has* — for each light,
+  switch, climate, cover, media player, lock, vacuum… and each motion, door,
+  temperature or similar sensor: its entity id, name, room, type, the device's
+  manufacturer and model, and the states it can be in. Sent when your devices
+  change, at most once a day otherwise. It never contains states, persons,
+  trackers, coordinates, or the sensors of a tracked phone.
+- **A snapshot when a situation fires** (Laris Situations): the current state of
+  the few devices that situation watches — "the salon climate is cooling" — and
+  when each last changed. Only devices the inventory already names; never a
+  person or a tracker. Nothing is sent while nothing fires.
 
-Entity ids are the most specific thing that leaves the house. Per-entity and
+Device and room **names** leave the house with the inventory (the cloud cannot
+tell an iron from a lamp without them); who is home never does. Per-entity and
 per-area consent is the planned next step; today consent is whole-home.
+
+## Home occupancy
+
+The integration provides `binary_sensor.laris_home_occupied`: `on` while at
+least one person with a device tracker is home, `off` when all of them are away,
+`unavailable` when nobody can be counted. It is computed locally and you can use
+it in your own automations. To leave someone out (a child without a phone, a
+guest), open the integration's **Configure** dialog and pick them under
+*Persons to leave out*.
+
+## Situations
+
+Besides habits, Laris notices what is happening *now* and offers a one-time
+action: "Nobody is home but the living-room AC is on. Shall I turn it off?"
+
+- The cloud works out from the inventory which situations are possible in your
+  home and sends them down as data. The integration watches for them **locally**,
+  with Home Assistant's own trigger machinery — no automation is created and
+  `automations.yaml` is not touched. The cloud does not listen to your home.
+- When one happens, you get a phone notification with **Yes / No** (Home
+  Assistant Companion app required). On Yes the integration checks that the
+  situation is still the case and only then acts; if it has passed meanwhile,
+  the notification is taken down, or you are told nothing was done.
+- **Without asking.** A situation can be given a standing permission — from the
+  dashboard, by voice, or by answering Yes when Laris follows up with "Shall I
+  do this without asking from now on?". From then on the integration acts first
+  and tells you afterwards, every time. That notification has one button,
+  **Don't do this again**, which puts the situation back to asking — from the
+  moment you tap it, even if the cloud cannot be reached. A home with no phone
+  to tell is never acted in unasked.
+- If the cloud is unreachable, nothing is asked; a standing permission keeps
+  working and still tells you what was done.
+- What a situation may do is a fixed list enforced inside the integration:
+  switching off, pausing, closing, locking — and, only ever after your Yes,
+  switching on or changing a temperature. Only the first group can ever run
+  without asking. It never unlocks, never opens a door, garage or gate, never
+  touches an alarm, and only acts on devices that are in the inventory.
+- The `homapel_insights.sync_situations` service (no arguments) fetches the
+  situations now instead of at the next hourly check; the Laris voice service
+  calls it after a change made by voice or on the dashboard.
 
 ## Wire contract
 
@@ -73,7 +127,23 @@ per-area consent is the planned next step; today consent is whole-home.
   response carries this unit's pending suggestions.
 - `POST /v1/insights/feedback` — accepted / rejected / snoozed.
 
-Both authenticate with `Authorization: Bearer <api_key>`.
+`schema_version: 3` — Laris Situations, Contract A of
+`../proactive_service/plans/LARIS_SITUATIONS_SPEC.md`:
+
+- `POST /v1/insights/inventory` — the home's inventory (A1).
+- `GET /v1/insights/situations` — the home's situations, with `ETag` /
+  `If-None-Match` (A2); `POST /v1/insights/situations/report` — what was armed
+  and what was refused (A2b).
+- `POST /v1/insights/situations/{situation_id}/fired` — a situation fired; the
+  answer says whether to ask (A3).
+- `POST /v1/insights/situations/events/{event_id}/feedback` — accepted /
+  rejected / expired (A4).
+- `POST /v1/insights/situations/{situation_id}/mode` — a mode change asked for
+  on a notification: `ask` from "Don't do this again", `act` from a Yes to the
+  follow-up (A5).
+
+All authenticate with `Authorization: Bearer <api_key>`. The two existing routes
+stay on version 2.
 
 ## Install (dev / manual)
 
