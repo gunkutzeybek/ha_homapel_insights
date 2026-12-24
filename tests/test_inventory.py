@@ -72,6 +72,8 @@ def _mock_cloud(aioclient_mock: AiohttpClientMocker, *, inventory_status: int = 
         json={"schema_version": 3, "status": "queued"} if inventory_status == 200 else {},
     )
     aioclient_mock.post(OBSERVATIONS_URL, json={"pending_suggestions": []})
+    # This home's cloud has no situations (tests/test_situations.py covers them).
+    aioclient_mock.get(f"{CLOUD_BASE_URL}/v1/insights/situations", status=404)
 
 
 def _inventory_posts(aioclient_mock: AiohttpClientMocker) -> list[dict]:

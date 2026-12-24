@@ -43,9 +43,10 @@ Dealers (planned, not built) have no footprint here.
 
 ## 3. Core principles
 
-- **Privacy first.** Aggregate, don't ship raw logs. Explicit whole-home opt-in today; per-entity/area consent is the planned next step. Observations carry entity ids only; the **inventory** (Laris Situations, below) also carries entity, device and area *names* — never states, persons, trackers or coordinates. Who is home never leaves the home: the cloud only ever sees the occupancy entity.
+- **Privacy first.** Aggregate, don't ship raw logs. Explicit whole-home opt-in today; per-entity/area consent is the planned next step. Observations carry entity ids only; the **inventory** (Laris Situations, below) also carries entity, device and area *names* — never states, persons, trackers or coordinates. A situation that **fires** sends the current state of the entities it watches (only ones the inventory names); nothing is sent while nothing fires. Who is home never leaves the home: the cloud only ever sees the occupancy entity.
 - **Cost is bounded by the edge.** The hourly cadence, the 14-day lookback and the observation shape decide what the cloud LLM ever sees — change them consciously.
 - **Don't be annoying.** Notification volume, snooze and rejection handling are product behaviour, not polish.
+- **What Laris may do in a home is decided on the edge, in code.** Situation actions run only through `analysis/safe_actions.py` (spec §6): explicit `entity_id` targets from the inventory, switch-off class without asking, switch-on class only after a Yes, never unlock / open a door / alarm. A model or the cloud never widens that.
 - **Wire contracts are shared.** `const.py`/upload models mirror `laris_insights/app/contracts.py` (`SCHEMA_VERSION = 2` for observations and feedback); a change lands in both repos together. The Laris Situations routes are `SITUATIONS_SCHEMA_VERSION = 3` and are fixed by the shared spec, not by either repo.
 
 ### Laris Situations (in progress)
@@ -55,7 +56,7 @@ Besides the 14-day habit analysis, Laris notices what is happening *now* and off
 | Phase | Edge scope | State |
 |---|---|---|
 | 1 Foundations | `binary_sensor.laris_home_occupied` (spec §5) + the excluded-persons option; collector uses the same rule, device-area fallback, `manual` read from the recorded context; inventory upload (A1) | built |
-| 2 Ask | load + arm situations (A2/A2b), fired → notification → answer (A3/A4), safe-action check (§6) | not started |
+| 2 Ask | load + arm situations (A2/A2b), fired → notification → answer (A3/A4), safe-action check (§6) | built |
 | 3 Act and revoke | local execution in `act`, "Don't do this again", `offer_standing`, A5, `sync_situations` service (A6) | not started |
 
 ---
@@ -70,25 +71,33 @@ custom_components/homapel_insights/
                      from homapel_conversation, keys the entry on unit_id. Options flow:
                      persons left out of the occupancy rule
   voice_api.py       GET /v1/units/status — the cheap key check (agentic_service)
-  uploader.py        POST /v1/insights/observations · /feedback (v2) · /inventory (v3)
-                     (Bearer api_key); 401 → reauth, 403 → repair issue
+  uploader.py        POST /v1/insights/observations · /feedback (v2) · /inventory ·
+                     /situations… (v3) (Bearer api_key); 401 → reauth, 403 → repair issue
   collector.py       recorder history → spans; occupancy from persons, device-area
                      fallback, `manual` from the recorder's context columns
   binary_sensor.py   binary_sensor.laris_home_occupied (spec §5)
   household.py       person entities + options → inputs of the occupancy rule
   inventory.py       registries → A1 body; registry-change debounce, upload timing
+  situations.py      Laris Situations: load (A2, ETag) → arm with HA's trigger/condition
+                     helpers → report (A2b) → fired (A3) → ask → answer (A4); clears an
+                     ask whose situation has passed
   analysis/          HA-free logic (unit-tested via conftest sys.path shim): rollup,
                      occupancy timeline, household rule, change origin, privacy,
-                     inventory filter / cap / hash / "is an upload due?"
-  delivery.py        mobile-app notifications with translated Accept/Reject actions
-  executor.py        on-edge execution of accepted actions
+                     inventory filter / cap / hash / "is an upload due?",
+                     safe_actions (spec §6), situations (what version 1 allows,
+                     arming plan, fired snapshot, the cloud's answer)
+  delivery.py        mobile-app notifications with translated Accept/Reject actions;
+                     situation asks (Yes / No), follow-up notices, clearing
+  executor.py        on-edge execution of accepted actions; situation actions go
+                     through the safe-action check, service call by service call
   storage.py         HA Store for local state
   const.py, strings.json, translations/{en,tr}.json, manifest.json (requirements: [])
-tests/test_analyzers.py · test_inventory_rules.py     HA-free logic
+tests/test_analyzers.py · test_inventory_rules.py · test_situation_rules.py   HA-free logic
 tests/test_config_flow.py · test_uploader.py · test_delivery.py · test_collector.py ·
-test_occupancy_entity.py · test_inventory.py
+test_occupancy_entity.py · test_inventory.py · test_situations.py
                             on a real HA (pytest-homeassistant-custom-component);
                             test_collector.py runs against a real in-memory recorder
+tests/test_ha_trigger_helpers.py   what situations lean on in HA itself (no integration)
 pyproject.toml       ruff (py312, line 100, E,F,I,N,UP,B,SIM) + pytest (asyncio auto) +
                      the `test` extra pinning pytest-homeassistant-custom-component; no mypy
 .github/workflows/validate.yml   hacs/action + hassfest + ruff/pytest
@@ -121,4 +130,22 @@ Dev install: copy `custom_components/homapel_insights/` into HA's `config/custom
 - **`manual` leans on recorder internals.** Recorder history states carry an empty context, so `collector._read_change_origins` reads `States.context_user_id_bin` / `context_parent_id_bin` itself (lazy import, any failure → `manual` is left out of the upload, never guessed). If a Home Assistant release moves those columns, `tests/test_collector.py` is what goes red.
 - **Occupancy entity id.** The entity asks for `binary_sensor.laris_home_occupied`, but the registry may hand out another id (clash, rename). Never hardcode it in a contract: the inventory reports the real id in `home.occupancy_entity`.
 - **Inventory hash** covers `language`, `timezone`, `home` and `entities` — not `ha_version` / `integration_version`, so a Home Assistant update does not cost a profile run. It is built from the registries only (not from states), so it does not flap while integrations load.
+- **Situations lean on HA's automation helpers.** `situations.py` validates with
+  `cv.TRIGGER_SCHEMA` / `cv.CONDITIONS_SCHEMA` + `helpers.trigger.async_validate_trigger_config`
+  / `helpers.condition.async_validate_conditions_config` and arms with
+  `async_initialize_triggers` / `async_conditions_from_config`. No automation entity, no
+  `automations.yaml`. `tests/test_ha_trigger_helpers.py` pins that behaviour; it is what goes
+  red when a Home Assistant release changes it. The trigger action has to be a plain coroutine
+  function, and HA's validators accept far more than the spec allows (templates, device
+  triggers…) — `analysis/situations.py` refuses those first.
+- **Automation semantics.** Only a *change* fires: a situation that is already true when it
+  is armed (HA restart, new `revision`) stays silent until its trigger entity changes again,
+  and a running `for` timer is lost. "Has it passed?" is decided from `condition` alone.
+- **Two execution paths, on purpose.** Habit suggestions (`run_action` /
+  `install_automation`) run the cloud's draft as a script after an Accept; situation actions
+  never do — they are single service calls checked against `analysis/safe_actions.py` and
+  the home's inventory right before each run. Do not route one through the other.
+- **Tests with chained state changes** (person → occupancy entity → trigger) need several
+  turns of the event loop before the frozen clock moves — see `_settle` in
+  `tests/test_situations.py`.
 - `proactive_service/PROACTIVE_INSIGHTS_PLAN.md` describes edge-side deterministic analyzers producing verdicts; the shipped design ships observation windows and lets the cloud decide. Where they disagree, the code wins.

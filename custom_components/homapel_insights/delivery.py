@@ -9,6 +9,10 @@ message with no buttons.
 Tapping a button fires a `mobile_app_notification_action` event whose action
 string encodes the verb + suggestion id; `async_setup_entry` listens for it,
 runs the stashed action on accept, and reports the choice back to the cloud.
+
+Laris Situations asks (LARIS_SITUATIONS_SPEC.md §4 A3) go out the same way, with
+the same Yes / No labels but their own verbs and tag, so an ask can be cleared
+from every phone once the situation has passed.
 """
 
 from __future__ import annotations
@@ -28,6 +32,8 @@ from .const import (
     BTN_REJECT,
     BTN_REJECT_FALLBACK,
     BTN_REJECT_TRANSLATION_KEY,
+    BTN_SITUATION_NO,
+    BTN_SITUATION_YES,
     DOMAIN,
     KIND_RUN_ACTION,
     TRANSLATION_CATEGORY_COMMON,
@@ -119,3 +125,75 @@ async def deliver_suggestions(
             actionable,
             len(services),
         )
+
+
+# --- Laris Situations -------------------------------------------------------
+
+# The Companion apps' command for taking a notification down again.
+_CLEAR_NOTIFICATION = "clear_notification"
+_DEFAULT_TITLE = "Laris"
+
+
+def has_mobile_app(hass: HomeAssistant) -> bool:
+    """Is there a phone an ask could reach?"""
+    return bool(_mobile_app_notify_services(hass))
+
+
+def situation_tag(event_id: str) -> str:
+    """Notification tag of one fired situation: later messages replace or clear it."""
+    return f"{DOMAIN}_situation_{event_id}"
+
+
+async def async_common_text(hass: HomeAssistant, key: str, fallback: str) -> str:
+    """One of the integration's own sentences (strings.json -> `common`)."""
+    translations = await async_get_translations(
+        hass, hass.config.language, TRANSLATION_CATEGORY_COMMON, {DOMAIN}
+    )
+    return translations.get(f"component.{DOMAIN}.{TRANSLATION_CATEGORY_COMMON}.{key}", fallback)
+
+
+async def _notify_all(hass: HomeAssistant, payload: dict) -> bool:
+    services = _mobile_app_notify_services(hass)
+    for service in services:
+        await hass.services.async_call("notify", service, payload, blocking=False)
+    return bool(services)
+
+
+async def deliver_situation_ask(hass: HomeAssistant, event_id: str, title: str, body: str) -> bool:
+    """Ask every phone, with Yes / No. False when there is no phone to ask."""
+    yes, no = await _async_button_labels(hass)
+    return await _notify_all(
+        hass,
+        {
+            "title": title or _DEFAULT_TITLE,
+            "message": body,
+            "data": {
+                "tag": situation_tag(event_id),
+                "actions": [
+                    {"action": _encode_action(BTN_SITUATION_YES, event_id), "title": yes},
+                    {"action": _encode_action(BTN_SITUATION_NO, event_id), "title": no},
+                ],
+            },
+        },
+    )
+
+
+async def deliver_situation_notice(
+    hass: HomeAssistant, event_id: str, title: str, message: str
+) -> bool:
+    """A plain follow-up on the same tag (it replaces the ask where it is still up)."""
+    return await _notify_all(
+        hass,
+        {
+            "title": title or _DEFAULT_TITLE,
+            "message": message,
+            "data": {"tag": situation_tag(event_id)},
+        },
+    )
+
+
+async def clear_situation_notification(hass: HomeAssistant, event_id: str) -> bool:
+    """Take an ask down from every phone: the situation has passed."""
+    return await _notify_all(
+        hass, {"message": _CLEAR_NOTIFICATION, "data": {"tag": situation_tag(event_id)}}
+    )

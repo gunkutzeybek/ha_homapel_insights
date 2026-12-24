@@ -82,7 +82,9 @@
   },
   "common": {
     "notification_accept": "Yes",
-    "notification_reject": "No"
+    "notification_reject": "No",
+    "situation_passed": "Things have changed since I asked, so I did nothing.",
+    "situation_failed": "I could not do that."
   },
   "services": {
     "upload_test_signal": {

@@ -15,14 +15,17 @@ surfaced instead of logged:
 Both are cleared by the next successful call.
 
 The observation and feedback routes speak wire version 2; the Laris Situations
-routes (the inventory here) are version 3 — see `const.py`.
+routes (inventory, situations, fired, feedback on a fired event) are version 3 —
+see `const.py`.
 """
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass, field
+from typing import Any
 
-from aiohttp import ClientError, ClientResponse, ClientSession
+from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
@@ -32,6 +35,7 @@ from .const import (
     DOMAIN,
     ISSUE_UNIT_NOT_ACTIVE,
     SCHEMA_VERSION,
+    SITUATIONS_SCHEMA_VERSION,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -39,6 +43,24 @@ _LOGGER = logging.getLogger(__name__)
 # `/insights/feedback` 403s a suggestion that belongs to a different unit. That
 # is not a subscription problem, so it must not raise the repair issue.
 CODE_NOT_YOUR_SUGGESTION = "not_your_suggestion"
+
+# A fired situation waits on the cloud's answer before anybody is asked, and an
+# answer waits on nothing: neither may hang on a slow connection.
+_SITUATION_TIMEOUT = ClientTimeout(total=15)
+# Refusals that say nothing about the request itself: worth another try later.
+_RETRY_STATUSES = frozenset({401, 403, 408, 429})
+
+
+@dataclass(frozen=True)
+class SituationsFetch:
+    """Outcome of one `GET /v1/insights/situations` (A2)."""
+
+    # False: the call did not go through — keep what is armed, try again later.
+    ok: bool
+    # True on a 304: the list the edge holds is still the cloud's.
+    not_modified: bool = False
+    body: dict[str, Any] = field(default_factory=dict)
+    etag: str | None = None
 
 
 async def _error_code(resp: ClientResponse) -> str | None:
@@ -171,3 +193,89 @@ class InsightsUploader:
         except (ClientError, TimeoutError) as err:
             _LOGGER.warning("inventory upload error: %s", err)
             return None
+
+    # --- Laris Situations (wire v3) ----------------------------------------
+
+    @property
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self._api_key}"}
+
+    async def fetch_situations(self, etag: str | None) -> SituationsFetch:
+        """GET the home's situations (spec A2), conditional on `etag`."""
+        url = f"{self._base_url}/v1/insights/situations"
+        headers = self._headers
+        if etag:
+            headers["If-None-Match"] = etag
+        try:
+            async with self._session.get(
+                url, headers=headers, timeout=_SITUATION_TIMEOUT
+            ) as resp:
+                if resp.status == 304:
+                    self._clear_auth_issues()
+                    return SituationsFetch(ok=True, not_modified=True, etag=etag)
+                if resp.status == 404:
+                    # A cloud that predates Laris Situations has no such route.
+                    _LOGGER.debug("the cloud has no situations yet (HTTP 404)")
+                    return SituationsFetch(ok=False)
+                if resp.status != 200:
+                    await self._handle_error_status(resp)
+                    _LOGGER.warning("situations fetch failed: HTTP %s", resp.status)
+                    return SituationsFetch(ok=False)
+                self._clear_auth_issues()
+                body = await resp.json()
+                if not isinstance(body, dict):
+                    _LOGGER.warning("situations fetch returned something that is not an object")
+                    return SituationsFetch(ok=False)
+                return SituationsFetch(ok=True, body=body, etag=resp.headers.get("ETag"))
+        except (ClientError, TimeoutError, ValueError) as err:
+            _LOGGER.warning("situations fetch error: %s", err)
+            return SituationsFetch(ok=False)
+
+    async def _post_situations(self, path: str, body: dict, what: str) -> tuple[int, Any] | None:
+        """POST a v3 body. Returns (status, json) or None when nothing answered."""
+        url = f"{self._base_url}/v1/insights/situations{path}"
+        payload = {"schema_version": SITUATIONS_SCHEMA_VERSION, **body}
+        try:
+            async with self._session.post(
+                url, json=payload, headers=self._headers, timeout=_SITUATION_TIMEOUT
+            ) as resp:
+                if resp.status != 200:
+                    await self._handle_error_status(resp)
+                    _LOGGER.warning("%s failed: HTTP %s", what, resp.status)
+                    return resp.status, None
+                self._clear_auth_issues()
+                try:
+                    return 200, await resp.json()
+                except ValueError:
+                    return 200, None
+        except (ClientError, TimeoutError) as err:
+            _LOGGER.warning("%s error: %s", what, err)
+            return None
+
+    async def report_situations(self, results: list[dict]) -> bool:
+        """POST what was armed and what was refused (spec A2b)."""
+        answer = await self._post_situations("/report", {"results": results}, "situation report")
+        return answer is not None and answer[0] == 200
+
+    async def situation_fired(self, situation_id: str, body: dict) -> dict | None:
+        """POST a fire (spec A3). None = no usable answer: the edge stays quiet."""
+        answer = await self._post_situations(f"/{situation_id}/fired", body, "situation fired")
+        if answer is None or answer[0] != 200 or not isinstance(answer[1], dict):
+            return None
+        return answer[1]
+
+    async def situation_feedback(self, event_id: str, action: str, executed: bool) -> bool:
+        """POST the answer to a fired event (spec A4).
+
+        False only when it is worth sending again: nothing answered, the cloud
+        failed, or the key / subscription is the problem. Any other refusal
+        (an event the cloud does not know) is dropped — repeating it cannot help.
+        """
+        answer = await self._post_situations(
+            f"/events/{event_id}/feedback",
+            {"action": action, "executed": executed},
+            "situation feedback",
+        )
+        if answer is None:
+            return False
+        return answer[0] < 500 and answer[0] not in _RETRY_STATUSES

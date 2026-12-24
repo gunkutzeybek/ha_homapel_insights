@@ -1,0 +1,367 @@
+"""Situation rules (HA-free) — LARIS_SITUATIONS_SPEC.md §4 A2–A4.
+
+A situation is data the cloud authored for this home: trigger + conditions +
+one action + texts + mode. Everything that can be decided without a running
+Home Assistant is decided here so it can be tested without one:
+
+* reading the A2 list, and refusing what version 1 does not allow (HA's own
+  validators accept far more: templates, device triggers, events…),
+* which situations to arm, re-arm or drop after a new list,
+* what goes into the `fired` snapshot,
+* reading the cloud's answer to `fired`,
+* when an unanswered ask is over.
+
+`situations.py` (HA-coupled) arms the configs with HA's trigger and condition
+helpers and feeds these functions.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any
+
+from .inventory import INVENTORY_DOMAINS
+from .safe_actions import contains_template, is_entity_id
+
+MODE_OFF = "off"
+MODE_ASK = "ask"
+MODE_ACT = "act"
+WATCHED_MODES = frozenset({MODE_ASK, MODE_ACT})
+
+# What the cloud may author in version 1 (A2). The edge refuses anything else.
+ALLOWED_TRIGGERS = frozenset({"state", "numeric_state", "time", "sun"})
+ALLOWED_CONDITIONS = frozenset({"state", "numeric_state", "time", "sun", "and", "or", "not"})
+_GROUP_CONDITIONS = frozenset({"and", "or", "not"})
+_NEEDS_ENTITY = frozenset({"state", "numeric_state"})
+# Keys that have no business in a version-1 config, whatever the platform.
+_FORBIDDEN_KEYS = frozenset({"value_template", "device_id", "domain", "variables"})
+_MAX_TRIGGERS = 10
+_MAX_CONDITION_DEPTH = 5
+
+ARMED = "armed"
+INVALID = "invalid"
+# The cloud stores at most this much of an arming error (A2b).
+_MAX_ERROR_CHARS = 500
+
+# A3 `snapshot`: at most this many entities, and only device states — never a
+# person, a tracker or anything else the inventory would not carry.
+MAX_SNAPSHOT_ENTITIES = 50
+
+# An ask nobody answered is over after this long (A4 `expired`).
+ASK_LIFETIME = timedelta(hours=12)
+# The same situation does not call the cloud twice inside this window. The
+# cloud owns cooldown and the daily cap; this only keeps a flapping sensor
+# from turning into a request per state change.
+MIN_FIRE_SPACING = timedelta(minutes=5)
+
+FEEDBACK_ACCEPTED = "accepted"
+FEEDBACK_REJECTED = "rejected"
+FEEDBACK_EXPIRED = "expired"
+
+DECISION_NOTIFY = "notify"
+KIND_ASK = "ask"
+KIND_ACTED = "acted"
+# `suppress` reasons that mean "your list is out of date" — fetch it again.
+STALE_REASONS = frozenset({"stale_revision", "mode_off"})
+
+
+@dataclass(frozen=True)
+class Situation:
+    """One A2 item, reduced to what the edge uses."""
+
+    situation_id: str
+    revision: int
+    mode: str
+    trigger: list[dict[str, Any]]
+    condition: list[dict[str, Any]]
+    action: dict[str, Any]
+    key: str = ""
+    watch_entities: tuple[str, ...] = ()
+    ask_title: str = ""
+    ask_body: str = ""
+    acted_title: str = ""
+    acted_body: str = ""
+    can_act: bool = False
+
+    @property
+    def watched(self) -> bool:
+        return self.mode in WATCHED_MODES
+
+
+@dataclass(frozen=True)
+class ArmingResult:
+    """One line of the A2b report."""
+
+    situation_id: str
+    revision: int
+    status: str
+    error: str | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {
+            "situation_id": self.situation_id,
+            "revision": self.revision,
+            "status": self.status,
+        }
+        if self.error:
+            wire["error"] = self.error[:_MAX_ERROR_CHARS]
+        return wire
+
+
+def invalid(situation_id: str, revision: int, error: str) -> ArmingResult:
+    return ArmingResult(situation_id, revision, INVALID, error)
+
+
+def armed(situation_id: str, revision: int) -> ArmingResult:
+    return ArmingResult(situation_id, revision, ARMED)
+
+
+# --- shape -----------------------------------------------------------------
+
+
+def _entity_ids_error(config: Mapping[str, Any], kind: str, *, required: bool) -> str | None:
+    if "entity_id" not in config:
+        return f"{kind} needs an entity_id" if required else None
+    raw = config["entity_id"]
+    ids = [raw] if isinstance(raw, str) else raw
+    if not isinstance(ids, list) or not ids:
+        return f"{kind}: entity_id must name at least one entity"
+    for entity_id in ids:
+        if not is_entity_id(entity_id):
+            return f"{kind}: {entity_id!r} is not an explicit entity id"
+    return None
+
+
+def _common_error(config: Any, kind: str) -> str | None:
+    if not isinstance(config, Mapping):
+        return f"{kind} must be a mapping"
+    if forbidden := set(config) & _FORBIDDEN_KEYS:
+        return f"{kind}: {sorted(forbidden)} is not allowed"
+    if contains_template(config):
+        return f"{kind}: templates are not allowed"
+    return None
+
+
+def trigger_error(config: Any) -> str | None:
+    """Why this trigger config is outside version 1, or None."""
+    if error := _common_error(config, "trigger"):
+        return error
+    platform = config.get("platform", config.get("trigger"))
+    if platform not in ALLOWED_TRIGGERS:
+        return f"trigger platform {platform!r} is not allowed"
+    return _entity_ids_error(config, f"{platform} trigger", required=platform in _NEEDS_ENTITY)
+
+
+def condition_error(config: Any, depth: int = 0) -> str | None:
+    """Why this condition config is outside version 1, or None."""
+    if depth > _MAX_CONDITION_DEPTH:
+        return "conditions are nested too deeply"
+    if error := _common_error(config, "condition"):
+        return error
+    kind = config.get("condition")
+    if kind not in ALLOWED_CONDITIONS:
+        return f"condition {kind!r} is not allowed"
+    if kind in _GROUP_CONDITIONS:
+        nested = config.get("conditions")
+        if not isinstance(nested, list) or not nested:
+            return f"{kind} condition needs a list of conditions"
+        for sub in nested:
+            if error := condition_error(sub, depth + 1):
+                return error
+        return None
+    return _entity_ids_error(config, f"{kind} condition", required=kind in _NEEDS_ENTITY)
+
+
+def shape_error(trigger: Any, condition: Any) -> str | None:
+    """Why a situation's trigger/condition lists are outside version 1, or None."""
+    if not isinstance(trigger, list) or not trigger:
+        return "a situation needs at least one trigger"
+    if len(trigger) > _MAX_TRIGGERS:
+        return "too many triggers"
+    for config in trigger:
+        if error := trigger_error(config):
+            return error
+    if not isinstance(condition, list):
+        return "condition must be a list"
+    for config in condition:
+        if error := condition_error(config):
+            return error
+    return None
+
+
+# --- reading the A2 list ---------------------------------------------------
+
+
+def _text(raw: Any) -> tuple[str, str]:
+    if not isinstance(raw, Mapping):
+        return "", ""
+    return str(raw.get("title") or ""), str(raw.get("body") or "")
+
+
+@dataclass(frozen=True)
+class ParsedList:
+    situations: list[Situation] = field(default_factory=list)
+    # Listed but unusable: reported back as `invalid` (A2b).
+    rejected: list[ArmingResult] = field(default_factory=list)
+
+
+def parse_situations(body: Any) -> ParsedList:
+    """Read an A2 body. Unknown fields are ignored; an item without an id is skipped.
+
+    An item in a mode the edge does not know is read as `off`: not watched, not
+    reported — a newer cloud must not get its situation retired for it.
+    """
+    items = body.get("situations") if isinstance(body, Mapping) else None
+    parsed = ParsedList()
+    if not isinstance(items, list):
+        return parsed
+    seen: set[str] = set()
+    for raw in items:
+        if not isinstance(raw, Mapping):
+            continue
+        situation_id = raw.get("situation_id")
+        revision = raw.get("revision")
+        if not isinstance(situation_id, str) or not situation_id or situation_id in seen:
+            continue
+        if not isinstance(revision, int) or isinstance(revision, bool):
+            continue
+        seen.add(situation_id)
+
+        mode = raw.get("mode")
+        if mode not in WATCHED_MODES:
+            mode = MODE_OFF
+        trigger, condition = raw.get("trigger"), raw.get("condition", [])
+        action = raw.get("action")
+        if mode != MODE_OFF and (error := shape_error(trigger, condition)):
+            parsed.rejected.append(invalid(situation_id, revision, error))
+            continue
+        ask_title, ask_body = _text(raw.get("ask_text"))
+        if mode != MODE_OFF and not ask_body:
+            parsed.rejected.append(invalid(situation_id, revision, "ask_text has no body"))
+            continue
+        acted_title, acted_body = _text(raw.get("acted_text"))
+        watch = raw.get("watch_entities")
+        parsed.situations.append(
+            Situation(
+                situation_id=situation_id,
+                revision=revision,
+                mode=mode,
+                trigger=list(trigger) if isinstance(trigger, list) else [],
+                condition=list(condition) if isinstance(condition, list) else [],
+                action=dict(action) if isinstance(action, Mapping) else {},
+                key=str(raw.get("key") or ""),
+                watch_entities=tuple(e for e in watch if isinstance(e, str))
+                if isinstance(watch, list)
+                else (),
+                ask_title=ask_title,
+                ask_body=ask_body,
+                acted_title=acted_title,
+                acted_body=acted_body,
+                can_act=raw.get("can_act") is True,
+            )
+        )
+    return parsed
+
+
+# --- arming plan -----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ArmingPlan:
+    """What to do with the watchers after a new list."""
+
+    # Arm from scratch: new, or a new revision (drop the old watcher first).
+    arm: list[Situation] = field(default_factory=list)
+    # Same revision as the armed one: keep the watcher, take the new data.
+    keep: list[Situation] = field(default_factory=list)
+    # Watchers to remove: gone from the list, switched off, or about to re-arm.
+    drop: list[str] = field(default_factory=list)
+
+
+def plan_arming(armed_revisions: Mapping[str, int], listed: Collection[Situation]) -> ArmingPlan:
+    """Compare what is armed (id → revision) with the cloud's list."""
+    plan = ArmingPlan()
+    wanted: set[str] = set()
+    for situation in listed:
+        if not situation.watched:
+            continue
+        wanted.add(situation.situation_id)
+        if armed_revisions.get(situation.situation_id) == situation.revision:
+            plan.keep.append(situation)
+        else:
+            plan.arm.append(situation)
+    rearmed = {s.situation_id for s in plan.arm}
+    for situation_id in armed_revisions:
+        if situation_id not in wanted or situation_id in rearmed:
+            plan.drop.append(situation_id)
+    return plan
+
+
+# --- fired -----------------------------------------------------------------
+
+
+def snapshot_entity_ids(watch_entities: Collection[str]) -> list[str]:
+    """Which of a situation's `watch_entities` may go into the A3 snapshot."""
+    kept: list[str] = []
+    for entity_id in watch_entities:
+        if not is_entity_id(entity_id) or entity_id in kept:
+            continue
+        if entity_id.split(".", 1)[0] not in INVENTORY_DOMAINS:
+            continue
+        kept.append(entity_id)
+    return kept[:MAX_SNAPSHOT_ENTITIES]
+
+
+def fire_allowed(last_call_at: datetime | None, now: datetime) -> bool:
+    """May this situation call the cloud again?"""
+    return last_call_at is None or now - last_call_at >= MIN_FIRE_SPACING
+
+
+@dataclass(frozen=True)
+class FiredDecision:
+    """The cloud's answer to A3, reduced to what the edge acts on."""
+
+    notify: bool
+    event_id: str | None = None
+    kind: str | None = None
+    title: str = ""
+    body: str = ""
+    offer_standing: bool = False
+    reason: str | None = None
+
+    @property
+    def list_is_stale(self) -> bool:
+        return not self.notify and self.reason in STALE_REASONS
+
+
+def parse_fired_response(body: Any) -> FiredDecision:
+    """Read an A3 response. Anything that is not a complete `notify` is a suppress."""
+    if not isinstance(body, Mapping):
+        return FiredDecision(notify=False)
+    reason = body.get("reason") if isinstance(body.get("reason"), str) else None
+    event_id = body.get("event_id") if isinstance(body.get("event_id"), str) else None
+    notification = body.get("notification")
+    if body.get("decision") != DECISION_NOTIFY or not isinstance(notification, Mapping):
+        return FiredDecision(notify=False, event_id=event_id, reason=reason)
+    kind, text = notification.get("kind"), notification.get("body")
+    if not event_id or kind not in (KIND_ASK, KIND_ACTED) or not isinstance(text, str) or not text:
+        return FiredDecision(notify=False, event_id=event_id, reason=reason)
+    return FiredDecision(
+        notify=True,
+        event_id=event_id,
+        kind=kind,
+        title=str(notification.get("title") or ""),
+        body=text,
+        offer_standing=notification.get("offer_standing") is True,
+        reason=reason,
+    )
+
+
+# --- open asks -------------------------------------------------------------
+
+
+def ask_expired(sent_at: datetime, now: datetime) -> bool:
+    """Has an unanswered ask outlived its 12 hours?"""
+    return now - sent_at >= ASK_LIFETIME

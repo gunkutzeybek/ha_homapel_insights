@@ -6,9 +6,12 @@ suggestions as notifications. The edge is the senses, not the brain: it ships
 aggregated observations, never raw telemetry and never edge-side verdicts. The
 cloud LLM does all the deciding.
 
-Laris Situations (LARIS_SITUATIONS_SPEC.md) adds two foundations on top: the
-`binary_sensor.laris_home_occupied` entity (household occupancy from `person`
-entities) and the inventory upload (what the home has, sent when it changes).
+Laris Situations (LARIS_SITUATIONS_SPEC.md) adds the "what is happening now"
+lane on top: the `binary_sensor.laris_home_occupied` entity (household occupancy
+from `person` entities), the inventory upload (what the home has, sent when it
+changes), and the situations the cloud authors from it — watched here with HA's
+own trigger machinery, asked about on the phone, acted on after a Yes
+(`situations.py`). A home whose cloud returns no situations runs none of that.
 """
 
 from __future__ import annotations
@@ -49,12 +52,14 @@ from .const import (
     ISSUE_UNIT_NOT_ACTIVE,
     SERVICE_UPLOAD_TEST_SIGNAL,
     SIGNAL_OPTIONS_UPDATED,
+    SITUATION_VERBS,
 )
 from .contracts import build_observation_upload_request, build_observation_window
 from .delivery import deliver_suggestions
 from .executor import execute_accepted_action
 from .household import excluded_persons
 from .inventory import InventoryReporter
+from .situations import SituationManager
 from .storage import InsightsStore
 from .uploader import InsightsUploader
 from .voice_api import VoiceApiError, VoiceAuthError, async_get_unit_status
@@ -119,6 +124,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await store.load()
     integration = await async_get_integration(hass, DOMAIN)
     inventory = InventoryReporter(hass, entry, uploader, store, str(integration.version))
+    situations = SituationManager(hass, entry, uploader, store)
 
     def _to_observations(result) -> list[dict]:  # noqa: ANN001 — CollectionResult
         observations = [build_observation_window(w) for w in result.windows]
@@ -159,6 +165,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # 3. Keep the cloud's inventory current (retry / catch-up / daily copy).
         await inventory.async_poll()
 
+        # 4. Situations: answers the cloud missed, then the current list (A2).
+        await situations.async_poll()
+
     async def _on_notification_action(event: Event) -> None:
         # A Companion-app Accept/Reject button was tapped. Decode it, run the
         # accepted action locally, and queue feedback for the next upload poll.
@@ -166,6 +175,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if not action.startswith(ACTION_PREFIX):
             return  # not one of ours
         verb, _, suggestion_id = action[len(ACTION_PREFIX) :].partition(ACTION_SEPARATOR)
+        if verb in SITUATION_VERBS and suggestion_id:
+            # Yes / No on a Laris Situations ask; the id is the cloud's event id.
+            await situations.async_handle_answer(verb, suggestion_id)
+            return
         if verb not in (BTN_ACCEPT, BTN_REJECT) or not suggestion_id:
             _LOGGER.warning("ignoring malformed insight action: %s", action)
             return
@@ -223,6 +236,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_on_options_updated))
     inventory.async_start()
+    situations.async_start()
 
     cancel = async_track_time_interval(hass, _poll, DEFAULT_POLL_INTERVAL)
     cancel_action = hass.bus.async_listen(
@@ -233,6 +247,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "uploader": uploader,
         "store": store,
         "inventory": inventory,
+        "situations": situations,
         "cancel_poll": cancel,
         "cancel_action": cancel_action,
     }
@@ -256,6 +271,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         cancel_action()
     if data and (inventory := data.get("inventory")):
         inventory.async_stop()
+    if data and (situations := data.get("situations")):
+        situations.async_stop()
     if not hass.data.get(DOMAIN):
         hass.services.async_remove(DOMAIN, SERVICE_UPLOAD_TEST_SIGNAL)
     return True

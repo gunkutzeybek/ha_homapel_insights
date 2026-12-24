@@ -70,6 +70,10 @@ custom-repository step goes away.
   manufacturer and model, and the states it can be in. Sent when your devices
   change, at most once a day otherwise. It never contains states, persons,
   trackers, coordinates, or the sensors of a tracked phone.
+- **A snapshot when a situation fires** (Laris Situations): the current state of
+  the few devices that situation watches — "the salon climate is cooling" — and
+  when each last changed. Only devices the inventory already names; never a
+  person or a tracker. Nothing is sent while nothing fires.
 
 Device and room **names** leave the house with the inventory (the cloud cannot
 tell an iron from a lamp without them); who is home never does. Per-entity and
@@ -84,6 +88,25 @@ it in your own automations. To leave someone out (a child without a phone, a
 guest), open the integration's **Configure** dialog and pick them under
 *Persons to leave out*.
 
+## Situations
+
+Besides habits, Laris notices what is happening *now* and offers a one-time
+action: "Nobody is home but the living-room AC is on. Shall I turn it off?"
+
+- The cloud works out from the inventory which situations are possible in your
+  home and sends them down as data. The integration watches for them **locally**,
+  with Home Assistant's own trigger machinery — no automation is created and
+  `automations.yaml` is not touched. The cloud does not listen to your home.
+- When one happens, you get a phone notification with **Yes / No** (Home
+  Assistant Companion app required). On Yes the integration checks that the
+  situation is still the case and only then acts; if it has passed meanwhile,
+  the notification is taken down, or you are told nothing was done.
+- What a situation may do is a fixed list enforced inside the integration:
+  switching off, pausing, closing, locking — and, only ever after your Yes,
+  switching on or changing a temperature. It never unlocks, never opens a door,
+  garage or gate, never touches an alarm, and only acts on devices that are in
+  the inventory.
+
 ## Wire contract
 
 `schema_version: 2`, mirroring the cloud's `laris_insights/app/contracts.py`:
@@ -96,6 +119,13 @@ guest), open the integration's **Configure** dialog and pick them under
 `../proactive_service/plans/LARIS_SITUATIONS_SPEC.md`:
 
 - `POST /v1/insights/inventory` — the home's inventory (A1).
+- `GET /v1/insights/situations` — the home's situations, with `ETag` /
+  `If-None-Match` (A2); `POST /v1/insights/situations/report` — what was armed
+  and what was refused (A2b).
+- `POST /v1/insights/situations/{situation_id}/fired` — a situation fired; the
+  answer says whether to ask (A3).
+- `POST /v1/insights/situations/events/{event_id}/feedback` — accepted /
+  rejected / expired (A4).
 
 All authenticate with `Authorization: Bearer <api_key>`. The two existing routes
 stay on version 2.

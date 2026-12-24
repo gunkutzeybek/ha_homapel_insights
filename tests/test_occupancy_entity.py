@@ -28,10 +28,11 @@ TRACKED = {"device_trackers": ["device_tracker.phone"]}
 def setup_harness(
     recorder_mock: Any, enable_custom_integrations: None, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    """A stub recorder, and a cloud that accepts the setup-time inventory."""
+    """A stub recorder, and a cloud that takes the inventory and has no situations."""
     aioclient_mock.post(
         f"{CLOUD_BASE_URL}/v1/insights/inventory", json={"schema_version": 3, "status": "queued"}
     )
+    aioclient_mock.get(f"{CLOUD_BASE_URL}/v1/insights/situations", status=404)
 
 
 async def _setup(hass: HomeAssistant, options: dict[str, Any] | None = None) -> MockConfigEntry:

@@ -82,7 +82,9 @@
   },
   "common": {
     "notification_accept": "Evet",
-    "notification_reject": "Hayır"
+    "notification_reject": "Hayır",
+    "situation_passed": "Sorduğumdan beri durum değişti, bir şey yapmadım.",
+    "situation_failed": "Bunu yapamadım."
   },
   "services": {
     "upload_test_signal": {

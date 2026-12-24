@@ -79,6 +79,12 @@ ACTION_SEPARATOR = "::"
 BTN_ACCEPT = "accept"
 BTN_REJECT = "reject"
 
+# Laris Situations asks use their own verbs and carry the cloud's event id:
+# "homapel_insights__sit_yes::<event_id>".
+BTN_SITUATION_YES = "sit_yes"
+BTN_SITUATION_NO = "sit_no"
+SITUATION_VERBS = frozenset({BTN_SITUATION_YES, BTN_SITUATION_NO})
+
 # Feedback verbs sent to the cloud /feedback endpoint. These MUST match the
 # cloud's FeedbackActionLiteral (app/contracts.py): accepted | rejected | snoozed.
 FEEDBACK_ACCEPTED = "accepted"
@@ -107,3 +113,9 @@ BTN_REJECT_TRANSLATION_KEY = "notification_reject"
 # Used only if the translation cache has nothing (never in a normal HA).
 BTN_ACCEPT_FALLBACK = "Evet"
 BTN_REJECT_FALLBACK = "Hayır"
+
+# Texts the edge itself says about a situation (the ask text is the cloud's).
+SITUATION_PASSED_TRANSLATION_KEY = "situation_passed"
+SITUATION_FAILED_TRANSLATION_KEY = "situation_failed"
+SITUATION_PASSED_FALLBACK = "Sorduğumdan beri durum değişti, bir şey yapmadım."
+SITUATION_FAILED_FALLBACK = "Bunu yapamadım."

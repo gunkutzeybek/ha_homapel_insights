@@ -209,6 +209,18 @@ def build_inventory(
     }
 
 
+def inventory_entity_ids(hass: HomeAssistant, entry: ConfigEntry) -> frozenset[str]:
+    """Every entity the inventory tells the cloud about, plus the occupancy entity.
+
+    Laris Situations uses this as the edge's own boundary: only these entities
+    may be acted on, and only their states go into a `fired` snapshot.
+    """
+    body = build_inventory(hass, entry, "")
+    return frozenset(e["entity_id"] for e in body["entities"]) | {
+        body["home"]["occupancy_entity"]
+    }
+
+
 class InventoryReporter:
     """Keeps the cloud's copy of this home's inventory current."""
 
