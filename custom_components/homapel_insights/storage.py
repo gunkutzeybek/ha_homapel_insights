@@ -4,7 +4,8 @@ Cloud dedupe is handled cloud-side (one upserted row per entity), so this keeps
 only the small local state the edge owns: when we last ran, feedback actions
 awaiting the next upload poll, which inventory the cloud last accepted, and the
 Laris Situations state — the list the cloud last sent (with its ETag), the asks
-that are still waiting for an answer, and answers the cloud has not heard yet.
+that are still waiting for an answer, answers the cloud has not heard yet, and
+mode changes asked for on a notification that are not settled yet.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ class InsightsStore:
             "situations": {},
             "open_asks": {},
             "situation_feedback": [],
+            "mode_changes": {},
         }
 
     async def load(self) -> None:
@@ -45,6 +47,7 @@ class InsightsStore:
         self._data.setdefault("situations", {})
         self._data.setdefault("open_asks", {})
         self._data.setdefault("situation_feedback", [])
+        self._data.setdefault("mode_changes", {})
 
     async def save(self) -> None:
         await self._store.async_save(self._data)
@@ -115,6 +118,26 @@ class InsightsStore:
         queued = list(self._data["situation_feedback"])
         self._data["situation_feedback"] = []
         return queued
+
+    @property
+    def mode_changes(self) -> dict[str, dict]:
+        """Mode changes a notification button asked for, by situation id.
+
+        `{mode, revision, send}` — see `analysis.situations.settled_mode_changes`.
+        """
+        return self._data["mode_changes"]
+
+    def set_mode_change(
+        self, situation_id: str, mode: str, revision: int | None, *, send: bool
+    ) -> None:
+        self._data["mode_changes"][situation_id] = {
+            "mode": mode,
+            "revision": revision,
+            "send": send,
+        }
+
+    def pop_mode_change(self, situation_id: str) -> dict | None:
+        return self._data["mode_changes"].pop(situation_id, None)
 
     @property
     def last_run(self) -> str | None:

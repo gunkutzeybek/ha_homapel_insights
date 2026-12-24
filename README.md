@@ -101,11 +101,23 @@ action: "Nobody is home but the living-room AC is on. Shall I turn it off?"
   Assistant Companion app required). On Yes the integration checks that the
   situation is still the case and only then acts; if it has passed meanwhile,
   the notification is taken down, or you are told nothing was done.
+- **Without asking.** A situation can be given a standing permission — from the
+  dashboard, by voice, or by answering Yes when Laris follows up with "Shall I
+  do this without asking from now on?". From then on the integration acts first
+  and tells you afterwards, every time. That notification has one button,
+  **Don't do this again**, which puts the situation back to asking — from the
+  moment you tap it, even if the cloud cannot be reached. A home with no phone
+  to tell is never acted in unasked.
+- If the cloud is unreachable, nothing is asked; a standing permission keeps
+  working and still tells you what was done.
 - What a situation may do is a fixed list enforced inside the integration:
   switching off, pausing, closing, locking — and, only ever after your Yes,
-  switching on or changing a temperature. It never unlocks, never opens a door,
-  garage or gate, never touches an alarm, and only acts on devices that are in
-  the inventory.
+  switching on or changing a temperature. Only the first group can ever run
+  without asking. It never unlocks, never opens a door, garage or gate, never
+  touches an alarm, and only acts on devices that are in the inventory.
+- The `homapel_insights.sync_situations` service (no arguments) fetches the
+  situations now instead of at the next hourly check; the Laris voice service
+  calls it after a change made by voice or on the dashboard.
 
 ## Wire contract
 
@@ -126,6 +138,9 @@ action: "Nobody is home but the living-room AC is on. Shall I turn it off?"
   answer says whether to ask (A3).
 - `POST /v1/insights/situations/events/{event_id}/feedback` — accepted /
   rejected / expired (A4).
+- `POST /v1/insights/situations/{situation_id}/mode` — a mode change asked for
+  on a notification: `ask` from "Don't do this again", `act` from a Yes to the
+  follow-up (A5).
 
 All authenticate with `Authorization: Bearer <api_key>`. The two existing routes
 stay on version 2.

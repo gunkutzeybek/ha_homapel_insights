@@ -12,7 +12,9 @@ runs the stashed action on accept, and reports the choice back to the cloud.
 
 Laris Situations asks (LARIS_SITUATIONS_SPEC.md §4 A3) go out the same way, with
 the same Yes / No labels but their own verbs and tag, so an ask can be cleared
-from every phone once the situation has passed.
+from every phone once the situation has passed. What Laris did on its own is
+told with one button, "Don't do this again"; the follow-up "without asking from
+now on?" has Yes / No again. Those three buttons carry the situation id.
 """
 
 from __future__ import annotations
@@ -32,10 +34,14 @@ from .const import (
     BTN_REJECT,
     BTN_REJECT_FALLBACK,
     BTN_REJECT_TRANSLATION_KEY,
+    BTN_SITUATION_ALWAYS,
+    BTN_SITUATION_KEEP,
     BTN_SITUATION_NO,
+    BTN_SITUATION_STOP,
     BTN_SITUATION_YES,
     DOMAIN,
     KIND_RUN_ACTION,
+    SITUATION_STOP_LABEL,
     TRANSLATION_CATEGORY_COMMON,
 )
 from .storage import InsightsStore
@@ -197,3 +203,61 @@ async def clear_situation_notification(hass: HomeAssistant, event_id: str) -> bo
     return await _notify_all(
         hass, {"message": _CLEAR_NOTIFICATION, "data": {"tag": situation_tag(event_id)}}
     )
+
+
+async def deliver_situation_acted(
+    hass: HomeAssistant, token: str, situation_id: str, title: str, body: str
+) -> bool:
+    """Tell every phone what Laris just did on its own, with "Don't do this again"."""
+    stop = await async_common_text(hass, *SITUATION_STOP_LABEL)
+    return await _notify_all(
+        hass,
+        {
+            "title": title or _DEFAULT_TITLE,
+            "message": body,
+            "data": {
+                "tag": situation_tag(token),
+                "actions": [
+                    {"action": _encode_action(BTN_SITUATION_STOP, situation_id), "title": stop}
+                ],
+            },
+        },
+    )
+
+
+def standing_tag(situation_id: str) -> str:
+    """Tag of everything said about one situation's standing permission."""
+    return situation_tag(f"standing_{situation_id}")
+
+
+async def deliver_standing_offer(
+    hass: HomeAssistant, situation_id: str, title: str, question: str
+) -> bool:
+    """After a Yes: "Shall I do this without asking from now on?" — Yes / No."""
+    yes, no = await _async_button_labels(hass)
+    return await _notify_all(
+        hass,
+        {
+            "title": title or _DEFAULT_TITLE,
+            "message": question,
+            "data": {
+                "tag": standing_tag(situation_id),
+                "actions": [
+                    {"action": _encode_action(BTN_SITUATION_ALWAYS, situation_id), "title": yes},
+                    {"action": _encode_action(BTN_SITUATION_KEEP, situation_id), "title": no},
+                ],
+            },
+        },
+    )
+
+
+async def deliver_standing_notice(
+    hass: HomeAssistant, situation_id: str, title: str, message: str
+) -> bool:
+    """What became of the standing permission (it replaces the offer where it is still up)."""
+    return await deliver_situation_notice(hass, f"standing_{situation_id}", title, message)
+
+
+async def clear_standing_offer(hass: HomeAssistant, situation_id: str) -> bool:
+    """One answer is the answer: take the offer down from every phone."""
+    return await clear_situation_notification(hass, f"standing_{situation_id}")

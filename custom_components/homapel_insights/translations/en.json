@@ -84,12 +84,21 @@
     "notification_accept": "Yes",
     "notification_reject": "No",
     "situation_passed": "Things have changed since I asked, so I did nothing.",
-    "situation_failed": "I could not do that."
+    "situation_failed": "I could not do that.",
+    "situation_stop": "Don't do this again",
+    "situation_standing_question": "Shall I do this without asking from now on?",
+    "situation_standing_on": "OK, from now on I will do this without asking.",
+    "situation_standing_off": "OK, from now on I will ask first.",
+    "situation_standing_refused": "I am not allowed to do this without asking, so I will keep asking."
   },
   "services": {
     "upload_test_signal": {
       "name": "Upload test observation",
       "description": "Craft and upload one synthetic observation to verify the end-to-end loop."
+    },
+    "sync_situations": {
+      "name": "Sync situations",
+      "description": "Fetch this home's Laris situations from the cloud now, instead of at the next hourly check."
     }
   }
 }

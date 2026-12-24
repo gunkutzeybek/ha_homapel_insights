@@ -1,6 +1,6 @@
-"""Laris Situations on the edge: load, arm, fire, ask, answer (HA-coupled).
+"""Laris Situations on the edge: load, arm, fire, ask or act, answer (HA-coupled).
 
-LARIS_SITUATIONS_SPEC.md §4 A2–A4. The cloud authors what to watch for in this
+LARIS_SITUATIONS_SPEC.md §4 A2–A6. The cloud authors what to watch for in this
 home; this module watches for it with Home Assistant's own trigger and
 condition helpers — there is no automation entity and nothing is written to
 `automations.yaml`. A situation is data, not code:
@@ -11,12 +11,15 @@ condition helpers — there is no automation entity and nothing is written to
     Yes → conditions re-checked → the action, through the safe-action check
     the answer → A4;  the situation passes first → the notification is cleared
 
+A situation the household gave a standing permission for (mode `act`) skips the
+question: the action runs here first, then the cloud is told (A3, `acted`) and
+the phone says what was done, with one button, "Don't do this again" (A5). The
+home keeps doing that while the cloud is away, with the text the list carries.
+A revoke counts from the tap on, whether or not the cloud can hear it.
+
 The cloud never listens to the home: it hears from the edge only when something
 fires. Every rule that needs no Home Assistant is in `analysis/situations.py`
 and `analysis/safe_actions.py`.
-
-This phase asks; it never acts on its own. A situation in mode `act` is asked
-about like any other until local execution lands (spec §11, phase 3).
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -45,33 +49,52 @@ from .analysis.situations import (
     FEEDBACK_ACCEPTED,
     FEEDBACK_EXPIRED,
     FEEDBACK_REJECTED,
+    KIND_ACTED,
     KIND_ASK,
+    MODE_ACT,
     MODE_ASK,
+    MODE_DONE,
+    MODE_REFUSED,
+    MODE_RETRY,
     ArmingResult,
     ParsedList,
     Situation,
     armed,
     ask_expired,
     fire_allowed,
+    fire_mode,
     invalid,
+    is_revoked,
     parse_fired_response,
     parse_situations,
     plan_arming,
+    settled_mode_changes,
     snapshot_entity_ids,
+    standing_offer_allowed,
 )
 from .const import (
+    BTN_SITUATION_KEEP,
+    BTN_SITUATION_STOP,
     BTN_SITUATION_YES,
     DOMAIN,
     SITUATION_FAILED_FALLBACK,
     SITUATION_FAILED_TRANSLATION_KEY,
     SITUATION_PASSED_FALLBACK,
     SITUATION_PASSED_TRANSLATION_KEY,
+    SITUATION_STANDING_OFF,
+    SITUATION_STANDING_ON,
+    SITUATION_STANDING_QUESTION,
+    SITUATION_STANDING_REFUSED,
 )
 from .delivery import (
     async_common_text,
     clear_situation_notification,
+    clear_standing_offer,
+    deliver_situation_acted,
     deliver_situation_ask,
     deliver_situation_notice,
+    deliver_standing_notice,
+    deliver_standing_offer,
     has_mobile_app,
 )
 from .executor import check_situation_action, execute_situation_action
@@ -116,6 +139,8 @@ class SituationManager:
         self._uploader = uploader
         self._store = store
         self._watchers: dict[str, _Watcher] = {}
+        # Everything the cloud lists for this home, watched or not.
+        self._listed: dict[str, Situation] = {}
         self._ask_trackers: dict[str, CALLBACK_TYPE] = {}
         self._cancel_start: CALLBACK_TYPE | None = None
         self._cancel_sweep: CALLBACK_TYPE | None = None
@@ -169,16 +194,24 @@ class SituationManager:
     # --- A2 / A2b: load, arm, report ----------------------------------------
 
     async def async_poll(self) -> None:
-        """Hourly: answers the cloud missed, the current list, asks that are over."""
+        """Hourly: what the cloud missed, the current list, asks that are over."""
         if not self._started or self._stopped:
             return
         for queued in self._store.drain_situation_feedback():
             await self._async_send_feedback(
                 queued["event_id"], queued["action"], bool(queued.get("executed"))
             )
+        for situation_id, change in list(self._store.mode_changes.items()):
+            if change.get("send"):
+                await self._async_send_mode(situation_id, str(change.get("mode")))
         await self.async_refresh()
         await self._async_sweep()
         await self._store.save()
+
+    async def async_sync(self) -> None:
+        """`homapel_insights.sync_situations` (A6): fetch the list now."""
+        if self._started:
+            await self.async_refresh()
 
     async def async_refresh(self) -> None:
         """Fetch the situations (A2) and bring the watchers in line with them."""
@@ -190,8 +223,14 @@ class SituationManager:
             if self._stopped or not fetch.ok:
                 return
             if not fetch.not_modified:
-                results = await self._async_apply(parse_situations(fetch.body))
+                parsed = parse_situations(fetch.body)
+                results = await self._async_apply(parsed)
                 self._store.set_situations(fetch.body, fetch.etag)
+                # A mode change asked for here is settled once the list agrees.
+                for situation_id in settled_mode_changes(
+                    self._store.mode_changes, parsed.situations
+                ):
+                    self._store.pop_mode_change(situation_id)
                 await self._store.save()
                 self._in_sync = True
                 self._unreported = results
@@ -202,6 +241,7 @@ class SituationManager:
 
     async def _async_apply(self, parsed: ParsedList) -> list[ArmingResult]:
         """Arm, keep or drop watchers so they match `parsed`. Returns the A2b lines."""
+        self._listed = {situation.situation_id: situation for situation in parsed.situations}
         plan = plan_arming(
             {sid: watcher.situation.revision for sid, watcher in self._watchers.items()},
             parsed.situations,
@@ -304,73 +344,138 @@ class SituationManager:
             ask.get("situation_id") == situation_id for ask in self._store.open_asks.values()
         )
 
+    def _action_safe(self, situation: Situation) -> bool:
+        """Is the action in the Safe class of spec §6 — fit to run unasked?"""
+        return check_situation_action(self._hass, situation.action).allowed_in(MODE_ACT)
+
+    def _fire_mode(self, situation: Situation) -> str:
+        return fire_mode(
+            situation,
+            action_safe=self._action_safe(situation),
+            revoked=is_revoked(self._store.mode_changes.get(situation.situation_id)),
+        )
+
     async def _async_fired(self, situation_id: str, run_variables: dict[str, Any]) -> None:
-        """A trigger fired: if the conditions hold, ask the cloud what to do."""
+        """A trigger fired: if the conditions hold, ask about it — or act on it."""
         watcher = self._watchers.get(situation_id)
         if watcher is None or watcher.busy or self._stopped:
             return
         if not watcher.check(run_variables):
             return
-        if self._has_open_ask(situation_id):
+        mode = self._fire_mode(watcher.situation)
+        if mode == MODE_ASK and self._has_open_ask(situation_id):
             return  # already asked, still waiting for the answer
         now = dt_util.utcnow()
         if not fire_allowed(watcher.last_call_at, now):
             return
         if not has_mobile_app(self._hass):
-            _LOGGER.debug("situation %s fired, but there is no phone to ask", situation_id)
+            # Nobody to ask — and nobody to tell, so nothing is done unasked either.
+            _LOGGER.debug("situation %s fired, but there is no phone to reach", situation_id)
             return
 
-        situation = watcher.situation
         watcher.busy = True
         watcher.last_call_at = now
         try:
-            answer = await self._uploader.situation_fired(
-                situation_id,
-                {
-                    "revision": situation.revision,
-                    "fired_at": dt_util.now().isoformat(),
-                    "mode": MODE_ASK,
-                    "acted": False,
-                    "action_ok": None,
-                    "snapshot": self._snapshot(situation),
-                },
-            )
-            if answer is None:
-                return  # the cloud is unreachable: stay quiet
-            decision = parse_fired_response(answer)
-            if decision.list_is_stale:
-                self._hass.async_create_task(self.async_refresh())
-            if not decision.notify or decision.event_id is None:
-                _LOGGER.debug("situation %s suppressed (%s)", situation_id, decision.reason)
-                return
-            if decision.kind != KIND_ASK:
-                _LOGGER.debug("situation %s: unexpected %s reply", situation_id, decision.kind)
-                return
-
-            # The cloud took a moment: has the situation passed meanwhile?
-            if self._watchers.get(situation_id) is not watcher or not watcher.check(None):
-                await self._async_send_feedback(decision.event_id, FEEDBACK_EXPIRED, False)
-                await self._store.save()
-                return
-            title = decision.title or situation.ask_title
-            if not await deliver_situation_ask(self._hass, decision.event_id, title, decision.body):
-                await self._async_send_feedback(decision.event_id, FEEDBACK_EXPIRED, False)
-                await self._store.save()
-                return
-            self._store.add_open_ask(
-                decision.event_id,
-                {
-                    "situation_id": situation_id,
-                    "revision": situation.revision,
-                    "sent_at": now.isoformat(),
-                    "title": title,
-                    "offer_standing": decision.offer_standing,
-                },
-            )
-            self._track_ask(decision.event_id)
-            await self._store.save()
+            if mode == MODE_ACT:
+                await self._async_act(watcher)
+            else:
+                await self._async_ask(watcher, now)
         finally:
             watcher.busy = False
+
+    async def _async_ask(self, watcher: _Watcher, now: datetime) -> None:
+        """Mode `ask`: the cloud first; the phone only if it says so."""
+        situation = watcher.situation
+        situation_id = situation.situation_id
+        answer = await self._uploader.situation_fired(
+            situation_id,
+            {
+                "revision": situation.revision,
+                "fired_at": dt_util.now().isoformat(),
+                "mode": MODE_ASK,
+                "acted": False,
+                "action_ok": None,
+                "snapshot": self._snapshot(situation),
+            },
+        )
+        if answer is None:
+            return  # the cloud is unreachable: stay quiet
+        decision = parse_fired_response(answer)
+        if decision.list_is_stale:
+            self._hass.async_create_task(self.async_refresh())
+        if not decision.notify or decision.event_id is None:
+            _LOGGER.debug("situation %s suppressed (%s)", situation_id, decision.reason)
+            return
+        if decision.kind != KIND_ASK:
+            _LOGGER.debug("situation %s: unexpected %s reply", situation_id, decision.kind)
+            return
+
+        # The cloud took a moment: has the situation passed meanwhile?
+        if self._watchers.get(situation_id) is not watcher or not watcher.check(None):
+            await self._async_send_feedback(decision.event_id, FEEDBACK_EXPIRED, False)
+            await self._store.save()
+            return
+        title = decision.title or situation.ask_title
+        if not await deliver_situation_ask(self._hass, decision.event_id, title, decision.body):
+            await self._async_send_feedback(decision.event_id, FEEDBACK_EXPIRED, False)
+            await self._store.save()
+            return
+        self._store.add_open_ask(
+            decision.event_id,
+            {
+                "situation_id": situation_id,
+                "revision": situation.revision,
+                "sent_at": now.isoformat(),
+                "title": title,
+                "offer_standing": decision.offer_standing,
+            },
+        )
+        self._track_ask(decision.event_id)
+        await self._store.save()
+
+    async def _async_act(self, watcher: _Watcher) -> None:
+        """Mode `act`: do it here, then tell the cloud and the household.
+
+        The action does not wait for the cloud, and what was done is always
+        said: with the cloud's text when it answers, with the text the list
+        carries when it does not (or answers with anything but an `acted`
+        notice — the home was changed either way).
+        """
+        situation = watcher.situation
+        situation_id = situation.situation_id
+        # What the home looked like when it fired, not after the action.
+        snapshot = self._snapshot(situation)
+        fired_at = dt_util.now().isoformat()
+        done = await execute_situation_action(
+            self._hass,
+            situation_id,
+            situation.action,
+            mode=MODE_ACT,
+            known_entities=inventory_entity_ids(self._hass, self._entry),
+        )
+        answer = await self._uploader.situation_fired(
+            situation_id,
+            {
+                "revision": situation.revision,
+                "fired_at": fired_at,
+                "mode": MODE_ACT,
+                "acted": True,
+                "action_ok": done,
+                "snapshot": snapshot,
+            },
+        )
+        decision = parse_fired_response(answer) if answer is not None else None
+        if decision is not None and decision.list_is_stale:
+            self._hass.async_create_task(self.async_refresh())
+        if not done:
+            _LOGGER.warning("situation %s: the action did not go through", situation_id)
+            return
+
+        title, body = situation.acted_title, situation.acted_body
+        if decision is not None and decision.notify and decision.kind == KIND_ACTED:
+            title, body = decision.title or title, decision.body
+        token = (decision.event_id if decision is not None else None) or uuid.uuid4().hex
+        await deliver_situation_acted(self._hass, token, situation_id, title, body)
 
     # --- open asks ----------------------------------------------------------
 
@@ -485,6 +590,18 @@ class SituationManager:
                     event_id, ask, SITUATION_FAILED_TRANSLATION_KEY, SITUATION_FAILED_FALLBACK
                 )
             await self._async_send_feedback(event_id, FEEDBACK_ACCEPTED, executed)
+            if executed and standing_offer_allowed(
+                situation,
+                offered=ask.get("offer_standing") is True,
+                action_safe=self._action_safe(situation),
+            ):
+                # The cloud's choice (A3 `offer_standing`): one follow-up question.
+                await deliver_standing_offer(
+                    self._hass,
+                    situation.situation_id,
+                    str(ask.get("title") or ""),
+                    await async_common_text(self._hass, *SITUATION_STANDING_QUESTION),
+                )
         await self._store.save()
 
     async def _async_notice(
@@ -497,3 +614,75 @@ class SituationManager:
         """Tell the cloud the answer; keep it for the next poll if it cannot hear."""
         if not await self._uploader.situation_feedback(event_id, action, executed):
             self._store.queue_situation_feedback(event_id, action, executed)
+
+    # --- A5: the standing permission ----------------------------------------
+
+    async def async_handle_mode_button(self, verb: str, situation_id: str) -> None:
+        """The button under an `acted` notice, or Yes / No to the standing offer."""
+        situation = self._listed.get(situation_id)
+        if situation is None or self._stopped:
+            # Only a situation the cloud lists for this home is ever named to it.
+            _LOGGER.debug("mode button for a situation that is not listed: %s", situation_id)
+            return
+        if verb == BTN_SITUATION_STOP:
+            await self._async_revoke(situation)
+        else:
+            await clear_standing_offer(self._hass, situation_id)
+            if verb != BTN_SITUATION_KEEP:
+                await self._async_grant(situation)
+        await self._store.save()
+
+    async def _async_revoke(self, situation: Situation) -> None:
+        """Back to asking first — from this tap on, whether or not the cloud hears it."""
+        situation_id = situation.situation_id
+        if situation.mode == MODE_ACT:
+            self._store.set_mode_change(situation_id, MODE_ASK, situation.revision, send=True)
+            await self._store.save()
+            if await self._async_send_mode(situation_id, MODE_ASK) != MODE_RETRY:
+                await self.async_refresh()
+        elif situation.mode != MODE_ASK:
+            return  # switched off meanwhile: there is nothing to take back
+        await deliver_standing_notice(
+            self._hass,
+            situation_id,
+            situation.acted_title or situation.ask_title,
+            await async_common_text(self._hass, *SITUATION_STANDING_OFF),
+        )
+
+    async def _async_grant(self, situation: Situation) -> None:
+        """A Yes to the follow-up: ask the cloud for `act`. It decides; the edge only asks."""
+        situation_id = situation.situation_id
+        if not standing_offer_allowed(
+            situation, offered=True, action_safe=self._action_safe(situation)
+        ):
+            return
+        outcome = await self._async_send_mode(situation_id, MODE_ACT)
+        if outcome == MODE_DONE:
+            await self.async_refresh()
+            key = SITUATION_STANDING_ON
+        elif outcome == MODE_REFUSED:
+            key = SITUATION_STANDING_REFUSED
+        else:
+            # Not heard: the poll sends it again. Nothing is promised until then.
+            return
+        await deliver_standing_notice(
+            self._hass,
+            situation_id,
+            situation.ask_title,
+            await async_common_text(self._hass, *key),
+        )
+
+    async def _async_send_mode(self, situation_id: str, mode: str) -> str:
+        """Send a mode change (A5) and keep what is still owed for it."""
+        outcome = await self._uploader.set_situation_mode(situation_id, mode)
+        listed = self._listed.get(situation_id)
+        revision = listed.revision if listed is not None else None
+        if outcome == MODE_RETRY:
+            self._store.set_mode_change(situation_id, mode, revision, send=True)
+        elif mode == MODE_ASK:
+            # The cloud has answered. The revoke stays in force here until a
+            # fetched list no longer lets the situation act.
+            self._store.set_mode_change(situation_id, mode, revision, send=False)
+        else:
+            self._store.pop_mode_change(situation_id)
+        return outcome

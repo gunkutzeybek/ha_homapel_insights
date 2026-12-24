@@ -1,7 +1,8 @@
-"""Situation rules (HA-free) — LARIS_SITUATIONS_SPEC.md §4 A2–A4 and §6.
+"""Situation rules (HA-free) — LARIS_SITUATIONS_SPEC.md §4 A2–A5 and §6.
 
 The safe-action table, what version 1 allows in a trigger / condition, the
-arming plan, the `fired` snapshot and the cloud's answer to it.
+arming plan, the `fired` snapshot, the cloud's answer to it, and when the edge
+acts on its own or keeps a mode change.
 `tests/test_situations.py` covers the same flow on a real Home Assistant.
 """
 
@@ -30,12 +31,16 @@ from analysis.situations import (
     ask_expired,
     condition_error,
     fire_allowed,
+    fire_mode,
     invalid,
+    is_revoked,
     parse_fired_response,
     parse_situations,
     plan_arming,
+    settled_mode_changes,
     shape_error,
     snapshot_entity_ids,
+    standing_offer_allowed,
     trigger_error,
 )
 
@@ -550,3 +555,81 @@ def test_an_ask_is_over_after_twelve_hours() -> None:
 
 def test_an_armed_line_carries_no_error() -> None:
     assert armed("a", 2).to_wire() == {"situation_id": "a", "revision": 2, "status": ARMED}
+
+
+# ── ask or act ───────────────────────────────────────────────────────────────
+def _standing(mode: str = MODE_ACT, **overrides: object) -> Situation:
+    fields: dict = {"can_act": True, "acted_body": "Kapattım.", **overrides}
+    return Situation("a", 1, mode, [], [], {}, **fields)
+
+
+def test_a_standing_permission_acts_when_everything_agrees() -> None:
+    assert fire_mode(_standing(), action_safe=True, revoked=False) == MODE_ACT
+
+
+@pytest.mark.parametrize(
+    ("situation", "action_safe", "revoked"),
+    [
+        (_standing(MODE_ASK), True, False),
+        (_standing(can_act=False), True, False),
+        (_standing(acted_body=""), True, False),
+        (_standing(), False, False),
+        (_standing(), True, True),
+    ],
+    ids=[
+        "mode ask",
+        "the cloud says it may not act",
+        "nothing to tell afterwards",
+        "the action is not in the Safe class",
+        "the household took it back",
+    ],
+)
+def test_anything_less_is_asked_about(
+    situation: Situation, action_safe: bool, revoked: bool
+) -> None:
+    assert fire_mode(situation, action_safe=action_safe, revoked=revoked) == MODE_ASK
+
+
+def test_a_standing_permission_is_offered_only_where_it_could_be_used() -> None:
+    asking = _standing(MODE_ASK)
+
+    assert standing_offer_allowed(asking, offered=True, action_safe=True)
+    assert not standing_offer_allowed(asking, offered=False, action_safe=True)
+    assert not standing_offer_allowed(asking, offered=True, action_safe=False)
+    for unfit in (
+        _standing(MODE_ASK, can_act=False),
+        _standing(MODE_ASK, acted_body=""),
+        _standing(MODE_ACT),  # it already has one
+        _standing(MODE_OFF),
+    ):
+        assert not standing_offer_allowed(unfit, offered=True, action_safe=True)
+
+
+def test_only_a_kept_change_to_ask_is_a_revoke() -> None:
+    assert is_revoked({"mode": MODE_ASK, "revision": 1, "send": True})
+    assert is_revoked({"mode": MODE_ASK, "revision": 1, "send": False})
+    assert not is_revoked({"mode": MODE_ACT, "revision": 1, "send": True})
+    assert not is_revoked(None)
+
+
+@pytest.mark.parametrize(
+    ("change", "listed", "settled"),
+    [
+        # a revoke: over once the list no longer lets the situation act
+        ({"mode": MODE_ASK, "revision": 1, "send": False}, _situation("a", 2, MODE_ASK), True),
+        ({"mode": MODE_ASK, "revision": 1, "send": True}, _situation("a", 1, MODE_OFF), True),
+        # ...held while the list still says `act` and nothing else has happened
+        ({"mode": MODE_ASK, "revision": 1, "send": False}, _situation("a", 1, MODE_ACT), False),
+        # ...and while the cloud has not heard it, whatever the revision
+        ({"mode": MODE_ASK, "revision": 1, "send": True}, _situation("a", 3, MODE_ACT), False),
+        # the cloud heard it and the situation was set to `act` again afterwards
+        ({"mode": MODE_ASK, "revision": 1, "send": False}, _situation("a", 3, MODE_ACT), True),
+        # a grant waiting to be sent
+        ({"mode": MODE_ACT, "revision": 1, "send": True}, _situation("a", 1, MODE_ASK), False),
+        ({"mode": MODE_ACT, "revision": 1, "send": True}, _situation("a", 2, MODE_ACT), True),
+        # the situation is gone
+        ({"mode": MODE_ASK, "revision": 1, "send": True}, _situation("b", 1, MODE_ACT), True),
+    ],
+)
+def test_when_a_kept_mode_change_is_settled(change: dict, listed: Situation, settled: bool) -> None:
+    assert settled_mode_changes({"a": change}, [listed]) == (["a"] if settled else [])

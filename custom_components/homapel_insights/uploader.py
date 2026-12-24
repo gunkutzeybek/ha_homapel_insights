@@ -15,8 +15,8 @@ surfaced instead of logged:
 Both are cleared by the next successful call.
 
 The observation and feedback routes speak wire version 2; the Laris Situations
-routes (inventory, situations, fired, feedback on a fired event) are version 3 —
-see `const.py`.
+routes (inventory, situations, fired, feedback on a fired event, mode change)
+are version 3 — see `const.py`.
 """
 
 from __future__ import annotations
@@ -30,6 +30,13 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 
+from .analysis.situations import (
+    MODE_DONE,
+    MODE_DROPPED,
+    MODE_REFUSED,
+    MODE_RETRY,
+    MODE_SOURCE_NOTIFICATION,
+)
 from .const import (
     DASHBOARD_URL,
     DOMAIN,
@@ -279,3 +286,22 @@ class InsightsUploader:
         if answer is None:
             return False
         return answer[0] < 500 and answer[0] not in _RETRY_STATUSES
+
+    async def set_situation_mode(self, situation_id: str, mode: str) -> str:
+        """POST a mode change a notification button asked for (spec A5).
+
+        Returns how the cloud took it: `MODE_DONE`, `MODE_REFUSED` (409: this
+        situation may not run unasked), `MODE_RETRY` (nothing answered, the
+        cloud failed, or the key / subscription is the problem) or
+        `MODE_DROPPED` (any other refusal — the situation is gone).
+        """
+        answer = await self._post_situations(
+            f"/{situation_id}/mode",
+            {"mode": mode, "source": MODE_SOURCE_NOTIFICATION},
+            "situation mode change",
+        )
+        if answer is None or answer[0] >= 500 or answer[0] in _RETRY_STATUSES:
+            return MODE_RETRY
+        if answer[0] == 200:
+            return MODE_DONE
+        return MODE_REFUSED if answer[0] == 409 else MODE_DROPPED

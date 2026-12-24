@@ -346,3 +346,43 @@ async def test_which_answers_are_worth_sending_again(
         aioclient_mock.post(EVENT_FEEDBACK_URL, status=failure, json={})
 
     assert await uploader.situation_feedback(EVENT_ID, "rejected", False) is delivered
+
+
+@pytest.mark.parametrize(
+    ("answer", "outcome"),
+    [
+        (200, "done"),
+        (409, "refused"),
+        (404, "dropped"),
+        (422, "dropped"),
+        (500, "retry"),
+        (503, "retry"),
+        (401, "retry"),
+        (403, "retry"),
+        (429, "retry"),
+        ("unreachable", "retry"),
+    ],
+)
+async def test_how_the_cloud_took_a_mode_change(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    uploader: InsightsUploader,
+    answer: Any,
+    outcome: str,
+) -> None:
+    """Spec A5. `act_not_allowed` is a 409; only what may still work is retried."""
+    url = f"{SITUATIONS_URL}/{SITUATION_ID}/mode"
+    if answer == "unreachable":
+        aioclient_mock.post(url, exc=ClientError("no route"))
+    elif answer == 200:
+        aioclient_mock.post(url, json={"schema_version": 3, "situation": {"mode": "ask"}})
+    else:
+        aioclient_mock.post(url, status=answer, json=error("act_not_allowed"))
+
+    assert await uploader.set_situation_mode(SITUATION_ID, "ask") == outcome
+
+    assert aioclient_mock.mock_calls[0][2] == {
+        "schema_version": 3,
+        "mode": "ask",
+        "source": "notification",
+    }

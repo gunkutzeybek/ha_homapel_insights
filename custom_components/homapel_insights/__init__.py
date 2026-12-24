@@ -10,7 +10,8 @@ Laris Situations (LARIS_SITUATIONS_SPEC.md) adds the "what is happening now"
 lane on top: the `binary_sensor.laris_home_occupied` entity (household occupancy
 from `person` entities), the inventory upload (what the home has, sent when it
 changes), and the situations the cloud authors from it — watched here with HA's
-own trigger machinery, asked about on the phone, acted on after a Yes
+own trigger machinery, asked about on the phone, acted on after a Yes — or, where
+the household gave a standing permission, without asking and then told
 (`situations.py`). A home whose cloud returns no situations runs none of that.
 """
 
@@ -50,8 +51,10 @@ from .const import (
     FEEDBACK_ACCEPTED,
     FEEDBACK_REJECTED,
     ISSUE_UNIT_NOT_ACTIVE,
+    SERVICE_SYNC_SITUATIONS,
     SERVICE_UPLOAD_TEST_SIGNAL,
     SIGNAL_OPTIONS_UPDATED,
+    SITUATION_MODE_VERBS,
     SITUATION_VERBS,
 )
 from .contracts import build_observation_upload_request, build_observation_window
@@ -179,6 +182,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # Yes / No on a Laris Situations ask; the id is the cloud's event id.
             await situations.async_handle_answer(verb, suggestion_id)
             return
+        if verb in SITUATION_MODE_VERBS and suggestion_id:
+            # "Don't do this again" / "without asking from now on?"; the id is
+            # the situation's.
+            await situations.async_handle_mode_button(verb, suggestion_id)
+            return
         if verb not in (BTN_ACCEPT, BTN_REJECT) or not suggestion_id:
             _LOGGER.warning("ignoring malformed insight action: %s", action)
             return
@@ -226,6 +234,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await deliver_suggestions(hass, store, suggestions)
         await store.save()
 
+    async def _sync_situations(_call: ServiceCall) -> None:
+        # Spec A6: the voice service pokes the home after a voice or dashboard
+        # change so it takes effect now, not at the next hourly poll. No
+        # arguments, no target.
+        for data in list(hass.data.get(DOMAIN, {}).values()):
+            await data["situations"].async_sync()
+
     async def _on_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
         # The excluded-person option changed: the occupancy entity recomputes
         # now, and the inventory's `occupancy_available` may have flipped. No
@@ -252,6 +267,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "cancel_action": cancel_action,
     }
     hass.services.async_register(DOMAIN, SERVICE_UPLOAD_TEST_SIGNAL, _upload_test_signal)
+    hass.services.async_register(DOMAIN, SERVICE_SYNC_SITUATIONS, _sync_situations)
     _LOGGER.info("homapel_insights set up for entry %s", entry.entry_id)
     return True
 
@@ -275,4 +291,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         situations.async_stop()
     if not hass.data.get(DOMAIN):
         hass.services.async_remove(DOMAIN, SERVICE_UPLOAD_TEST_SIGNAL)
+        hass.services.async_remove(DOMAIN, SERVICE_SYNC_SITUATIONS)
     return True

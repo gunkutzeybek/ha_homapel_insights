@@ -84,12 +84,21 @@
     "notification_accept": "Evet",
     "notification_reject": "Hayır",
     "situation_passed": "Sorduğumdan beri durum değişti, bir şey yapmadım.",
-    "situation_failed": "Bunu yapamadım."
+    "situation_failed": "Bunu yapamadım.",
+    "situation_stop": "Bir daha yapma",
+    "situation_standing_question": "Bundan sonra bunu sormadan yapayım mı?",
+    "situation_standing_on": "Tamam, bundan sonra sormadan yapacağım.",
+    "situation_standing_off": "Tamam, bundan sonra önce soracağım.",
+    "situation_standing_refused": "Bunu sormadan yapmama izin yok, sormaya devam edeceğim."
   },
   "services": {
     "upload_test_signal": {
       "name": "Test gözlemi yükle",
       "description": "Uçtan uca döngüyü doğrulamak için tek bir sentetik gözlem oluşturup yükler."
+    },
+    "sync_situations": {
+      "name": "Durumları eşitle",
+      "description": "Bu evin Laris durumlarını bir sonraki saatlik kontrolü beklemeden şimdi buluttan alır."
     }
   }
 }

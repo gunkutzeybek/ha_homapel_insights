@@ -49,7 +49,7 @@ Dealers (planned, not built) have no footprint here.
 - **What Laris may do in a home is decided on the edge, in code.** Situation actions run only through `analysis/safe_actions.py` (spec §6): explicit `entity_id` targets from the inventory, switch-off class without asking, switch-on class only after a Yes, never unlock / open a door / alarm. A model or the cloud never widens that.
 - **Wire contracts are shared.** `const.py`/upload models mirror `laris_insights/app/contracts.py` (`SCHEMA_VERSION = 2` for observations and feedback); a change lands in both repos together. The Laris Situations routes are `SITUATIONS_SCHEMA_VERSION = 3` and are fixed by the shared spec, not by either repo.
 
-### Laris Situations (in progress)
+### Laris Situations (edge phases 1–3 built, not released)
 
 Besides the 14-day habit analysis, Laris notices what is happening *now* and offers a one-time action. The cross-repo contracts live in **`../proactive_service/plans/LARIS_SITUATIONS_SPEC.md`** (owned by the coordinating session — never edit it from here; a wrong contract is a report). This repo's part, by phase:
 
@@ -57,7 +57,7 @@ Besides the 14-day habit analysis, Laris notices what is happening *now* and off
 |---|---|---|
 | 1 Foundations | `binary_sensor.laris_home_occupied` (spec §5) + the excluded-persons option; collector uses the same rule, device-area fallback, `manual` read from the recorded context; inventory upload (A1) | built |
 | 2 Ask | load + arm situations (A2/A2b), fired → notification → answer (A3/A4), safe-action check (§6) | built |
-| 3 Act and revoke | local execution in `act`, "Don't do this again", `offer_standing`, A5, `sync_situations` service (A6) | not started |
+| 3 Act and revoke | local execution in `act`, "Don't do this again", `offer_standing`, A5, `sync_situations` service (A6) | built |
 
 ---
 
@@ -79,15 +79,18 @@ custom_components/homapel_insights/
   household.py       person entities + options → inputs of the occupancy rule
   inventory.py       registries → A1 body; registry-change debounce, upload timing
   situations.py      Laris Situations: load (A2, ETag) → arm with HA's trigger/condition
-                     helpers → report (A2b) → fired (A3) → ask → answer (A4); clears an
-                     ask whose situation has passed
+                     helpers → report (A2b) → fired (A3) → ask → answer (A4), or in
+                     mode `act`: act → tell; clears an ask whose situation has passed;
+                     mode changes from notification buttons (A5); `sync_situations` (A6)
   analysis/          HA-free logic (unit-tested via conftest sys.path shim): rollup,
                      occupancy timeline, household rule, change origin, privacy,
                      inventory filter / cap / hash / "is an upload due?",
                      safe_actions (spec §6), situations (what version 1 allows,
-                     arming plan, fired snapshot, the cloud's answer)
+                     arming plan, fired snapshot, the cloud's answer, ask-or-act,
+                     kept mode changes)
   delivery.py        mobile-app notifications with translated Accept/Reject actions;
-                     situation asks (Yes / No), follow-up notices, clearing
+                     situation asks (Yes / No), `acted` notices ("Don't do this
+                     again"), the standing-permission offer, follow-ups, clearing
   executor.py        on-edge execution of accepted actions; situation actions go
                      through the safe-action check, service call by service call
   storage.py         HA Store for local state
@@ -141,6 +144,18 @@ Dev install: copy `custom_components/homapel_insights/` into HA's `config/custom
 - **Automation semantics.** Only a *change* fires: a situation that is already true when it
   is armed (HA restart, new `revision`) stays silent until its trigger entity changes again,
   and a running `for` timer is lost. "Has it passed?" is decided from `condition` alone.
+- **`act` on the list is a request, not an order.** The edge acts unasked only when the
+  mode is `act`, `can_act` is true, the action is in the Safe class by the edge's own check,
+  the list carries `acted_text`, there is a phone to tell, and nobody tapped "Don't do this
+  again" since (`analysis.situations.fire_mode`). Anything less is asked about. What was done
+  is always said, with the stored `acted_text` when the cloud is away or answers anything
+  but an `acted` notice.
+- **A revoke is local first.** "Don't do this again" is kept in the store
+  (`mode_changes`) and stops the acting from the tap on; the cloud is told (A5) then or by
+  the next poll, and the entry goes when a fetched list no longer says `act`. A grant is the
+  opposite: nothing changes here until the cloud has accepted it and the list says so.
+- **The cloud bumps `revision` on a mode change**, so a grant or a revoke re-arms the
+  situation (a running `for` timer is lost, an open ask on the old revision expires).
 - **Two execution paths, on purpose.** Habit suggestions (`run_action` /
   `install_automation`) run the cloud's draft as a script after an Accept; situation actions
   never do — they are single service calls checked against `analysis/safe_actions.py` and

@@ -67,6 +67,8 @@ SIGNAL_OPTIONS_UPDATED = f"{DOMAIN}_options_updated_{{entry_id}}"
 
 # Service exposed for end-to-end verification: craft + upload one observation.
 SERVICE_UPLOAD_TEST_SIGNAL = "upload_test_signal"
+# Spec A6: fetch the situations now (called by the voice service after a change).
+SERVICE_SYNC_SITUATIONS = "sync_situations"
 
 # Actionable notification wiring (mobile-app Companion only).
 # Buttons fire this event when tapped; the encoded action string carries the
@@ -84,6 +86,13 @@ BTN_REJECT = "reject"
 BTN_SITUATION_YES = "sit_yes"
 BTN_SITUATION_NO = "sit_no"
 SITUATION_VERBS = frozenset({BTN_SITUATION_YES, BTN_SITUATION_NO})
+# Buttons that change a situation's mode (A5) carry the situation id instead:
+#   "Don't do this again" under an `acted` notice, and Yes / No under the
+#   follow-up "Shall I do this without asking from now on?".
+BTN_SITUATION_STOP = "sit_stop"
+BTN_SITUATION_ALWAYS = "sit_always"
+BTN_SITUATION_KEEP = "sit_keep"
+SITUATION_MODE_VERBS = frozenset({BTN_SITUATION_STOP, BTN_SITUATION_ALWAYS, BTN_SITUATION_KEEP})
 
 # Feedback verbs sent to the cloud /feedback endpoint. These MUST match the
 # cloud's FeedbackActionLiteral (app/contracts.py): accepted | rejected | snoozed.
@@ -119,3 +128,15 @@ SITUATION_PASSED_TRANSLATION_KEY = "situation_passed"
 SITUATION_FAILED_TRANSLATION_KEY = "situation_failed"
 SITUATION_PASSED_FALLBACK = "Sorduğumdan beri durum değişti, bir şey yapmadım."
 SITUATION_FAILED_FALLBACK = "Bunu yapamadım."
+# (translation key, fallback) of the texts around a standing permission.
+SITUATION_STOP_LABEL = ("situation_stop", "Bir daha yapma")
+SITUATION_STANDING_QUESTION = (
+    "situation_standing_question",
+    "Bundan sonra bunu sormadan yapayım mı?",
+)
+SITUATION_STANDING_ON = ("situation_standing_on", "Tamam, bundan sonra sormadan yapacağım.")
+SITUATION_STANDING_OFF = ("situation_standing_off", "Tamam, bundan sonra önce soracağım.")
+SITUATION_STANDING_REFUSED = (
+    "situation_standing_refused",
+    "Bunu sormadan yapmama izin yok, sormaya devam edeceğim.",
+)

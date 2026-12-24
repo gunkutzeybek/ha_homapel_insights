@@ -1,4 +1,4 @@
-"""Situation rules (HA-free) — LARIS_SITUATIONS_SPEC.md §4 A2–A4.
+"""Situation rules (HA-free) — LARIS_SITUATIONS_SPEC.md §4 A2–A5.
 
 A situation is data the cloud authored for this home: trigger + conditions +
 one action + texts + mode. Everything that can be decided without a running
@@ -9,7 +9,9 @@ Home Assistant is decided here so it can be tested without one:
 * which situations to arm, re-arm or drop after a new list,
 * what goes into the `fired` snapshot,
 * reading the cloud's answer to `fired`,
-* when an unanswered ask is over.
+* when an unanswered ask is over,
+* whether a fire is asked about or acted on, and what happens to a mode change
+  a notification button asked for (A5).
 
 `situations.py` (HA-coupled) arms the configs with HA's trigger and condition
 helpers and feeds these functions.
@@ -65,6 +67,16 @@ KIND_ASK = "ask"
 KIND_ACTED = "acted"
 # `suppress` reasons that mean "your list is out of date" — fetch it again.
 STALE_REASONS = frozenset({"stale_revision", "mode_off"})
+
+# A5: who asked for the mode change, and how the cloud took it.
+MODE_SOURCE_NOTIFICATION = "notification"
+MODE_DONE = "done"
+# Nothing answered, or the cloud / the key is the problem: worth sending again.
+MODE_RETRY = "retry"
+# 409 `act_not_allowed`: this situation may not run unasked.
+MODE_REFUSED = "refused"
+# Any other refusal (the situation is gone…): sending it again cannot help.
+MODE_DROPPED = "dropped"
 
 
 @dataclass(frozen=True)
@@ -365,3 +377,68 @@ def parse_fired_response(body: Any) -> FiredDecision:
 def ask_expired(sent_at: datetime, now: datetime) -> bool:
     """Has an unanswered ask outlived its 12 hours?"""
     return now - sent_at >= ASK_LIFETIME
+
+
+# --- ask or act ------------------------------------------------------------
+
+
+def fire_mode(situation: Situation, *, action_safe: bool, revoked: bool) -> str:
+    """How a fire of this situation is handled: `ask` or `act`.
+
+    The edge acts on its own only when all of this holds, whatever the list says:
+    the mode is `act`, the cloud marks the situation `can_act`, the action is in
+    the Safe class of spec §6 (`action_safe`, checked here on the edge), the
+    list carries the text to tell afterwards, and nobody in the home has taken
+    the permission back since (`revoked`). Anything less is asked about.
+    """
+    if (
+        situation.mode == MODE_ACT
+        and situation.can_act
+        and action_safe
+        and bool(situation.acted_body)
+        and not revoked
+    ):
+        return MODE_ACT
+    return MODE_ASK
+
+
+def standing_offer_allowed(situation: Situation, *, offered: bool, action_safe: bool) -> bool:
+    """After a Yes: may the edge ask "without asking from now on?" (A3 `offer_standing`)."""
+    return (
+        offered
+        and situation.mode == MODE_ASK
+        and situation.can_act
+        and action_safe
+        and bool(situation.acted_body)
+    )
+
+
+def is_revoked(change: Any) -> bool:
+    """Does this kept mode change take the standing permission back?"""
+    return isinstance(change, Mapping) and change.get("mode") == MODE_ASK
+
+
+def settled_mode_changes(
+    changes: Mapping[str, Mapping[str, Any]], listed: Collection[Situation]
+) -> list[str]:
+    """Which kept mode changes a freshly fetched list has made moot.
+
+    A change is kept as `{mode, revision, send}`: `send` while the cloud has not
+    answered it, and — for a revoke — for as long as the list still says `act`,
+    so the home stops acting from the tap on, not from the next fetch on.
+    """
+    by_id = {situation.situation_id: situation for situation in listed}
+    settled: list[str] = []
+    for situation_id, change in changes.items():
+        situation = by_id.get(situation_id)
+        if situation is None:
+            settled.append(situation_id)  # no such situation any more
+        elif change.get("mode") == MODE_ASK and situation.mode != MODE_ACT:
+            settled.append(situation_id)  # the list no longer lets it act
+        elif change.get("mode") == MODE_ACT and situation.mode == MODE_ACT:
+            settled.append(situation_id)  # already granted
+        elif not change.get("send") and situation.revision != change.get("revision"):
+            # The cloud answered, and the situation has changed since: the list
+            # is the newer word.
+            settled.append(situation_id)
+    return settled
