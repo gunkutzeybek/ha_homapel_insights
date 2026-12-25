@@ -4,8 +4,9 @@ Reads the entity/device/area registries into the A1 body and keeps the cloud's
 copy current:
 
 * once on setup (after Home Assistant has started, so the registries are whole);
-* when a registry change that can alter the inventory has been quiet for 10
-  minutes — and only if the inventory really differs from what was last sent;
+* when a registry change that can alter the inventory — or a reload of the
+  home's automations — has been quiet for 10 minutes, and only if the inventory
+  really differs from what was last sent;
 * on the hourly poll: a failed upload is retried, and an unchanged inventory is
   re-sent once a day at most.
 
@@ -14,6 +15,10 @@ no person or tracker entities, no coordinates, and nothing that hangs off a
 tracked personal device (a phone's battery sensor carries its owner's name).
 What qualifies, the cap, the hash and the "is it due?" decision are the HA-free
 `analysis.inventory`.
+
+Since 0.7.0 it also says what the home already does by itself (spec §17.3): the
+enabled automations, reduced to triggers and service calls on the entities
+listed here (`automations.py`, `analysis.automations`).
 
 The whole module sits behind the opt-in: it is only ever constructed by
 `async_setup_entry`, after the consent gate.
@@ -40,15 +45,16 @@ from .analysis.inventory import (
     INVENTORY_DOMAINS,
     cap_entities,
     debounce_delay,
-    inventory_hash,
     is_inventory_entity,
     registry_change_is_relevant,
     state_options,
     upload_due,
 )
+from .automations import EVENT_AUTOMATION_RELOADED, read_automations
 from .binary_sensor import occupancy_unique_id
 from .collector import entity_area_id
-from .const import DOMAIN, OCCUPANCY_ENTITY_ID, SITUATIONS_SCHEMA_VERSION
+from .const import DOMAIN, OCCUPANCY_ENTITY_ID
+from .contracts import build_inventory_upload_request
 from .household import excluded_persons, has_tracked_person
 
 if TYPE_CHECKING:
@@ -120,9 +126,17 @@ def _occupancy_block(hass: HomeAssistant, entry: ConfigEntry) -> tuple[str, bool
 
 
 def build_inventory(
-    hass: HomeAssistant, entry: ConfigEntry, integration_version: str
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    integration_version: str,
+    *,
+    with_automations: bool = True,
 ) -> dict[str, Any]:
-    """Build the A1 request body from the registries (loop-side, no I/O)."""
+    """Build the A1 request body from the registries (loop-side, no I/O).
+
+    `with_automations=False` is for a caller that only wants to know which
+    entities the inventory names.
+    """
     entity_registry = er.async_get(hass)
     device_registry = dr.async_get(hass)
     area_registry = ar.async_get(hass)
@@ -193,20 +207,19 @@ def build_inventory(
         "occupancy_available": occupancy_available,
         "areas": areas,
     }
-    language = hass.config.language
-    timezone = hass.config.time_zone
-    return {
-        "schema_version": SITUATIONS_SCHEMA_VERSION,
-        "inventory_hash": inventory_hash(
-            language=language, timezone=timezone, home=home, entities=entities
-        ),
-        "ha_version": ha_version,
-        "integration_version": integration_version,
-        "language": language,
-        "timezone": timezone,
-        "home": home,
-        "entities": entities,
-    }
+    automations = None
+    if with_automations:
+        # Only entities of this inventory are named in them.
+        automations = read_automations(hass, frozenset(e["entity_id"] for e in entities))
+    return build_inventory_upload_request(
+        ha_version=ha_version,
+        integration_version=integration_version,
+        language=hass.config.language,
+        timezone=hass.config.time_zone,
+        home=home,
+        entities=entities,
+        automations=automations,
+    )
 
 
 def inventory_entity_ids(hass: HomeAssistant, entry: ConfigEntry) -> frozenset[str]:
@@ -215,7 +228,7 @@ def inventory_entity_ids(hass: HomeAssistant, entry: ConfigEntry) -> frozenset[s
     Laris Situations uses this as the edge's own boundary: only these entities
     may be acted on, and only their states go into a `fired` snapshot.
     """
-    body = build_inventory(hass, entry, "")
+    body = build_inventory(hass, entry, "", with_automations=False)
     return frozenset(e["entity_id"] for e in body["entities"]) | {
         body["home"]["occupancy_entity"]
     }
@@ -251,6 +264,7 @@ class InventoryReporter:
             bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._on_entity_registry),
             bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, self._on_device_registry),
             bus.async_listen(ar.EVENT_AREA_REGISTRY_UPDATED, self._on_area_registry),
+            bus.async_listen(EVENT_AUTOMATION_RELOADED, self._on_automations_reloaded),
             async_at_started(self._hass, self._on_started),
         ]
 
@@ -290,6 +304,14 @@ class InventoryReporter:
 
     @callback
     def _on_area_registry(self, _event: Event) -> None:
+        self.async_schedule_change()
+
+    @callback
+    def _on_automations_reloaded(self, _event: Event) -> None:
+        """An automation was saved, added or removed (spec §17.3).
+
+        Switching one on or off reloads nothing; the hourly poll sees that.
+        """
         self.async_schedule_change()
 
     @callback
@@ -351,6 +373,10 @@ class InventoryReporter:
         self._store.set_inventory_sent(body["inventory_hash"], now.isoformat())
         await self._store.save()
         _LOGGER.debug(
-            "inventory uploaded (%s, %d entities): %s", reason, len(body["entities"]), status
+            "inventory uploaded (%s, %d entities, %s automations): %s",
+            reason,
+            len(body["entities"]),
+            len(body["automations"]) if "automations" in body else "unread",
+            status,
         )
         return True

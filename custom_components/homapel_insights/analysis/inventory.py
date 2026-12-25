@@ -167,14 +167,32 @@ def canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def inventory_hash(*, language: str, timezone: str, home: dict, entities: list[dict]) -> str:
+def inventory_hash(
+    *,
+    language: str,
+    timezone: str,
+    home: dict,
+    entities: list[dict],
+    automations: list[dict] | None = None,
+) -> str:
     """sha256 over what a profile run would read.
 
     `ha_version` and `integration_version` are deliberately left out: a Home
     Assistant update changes neither the devices nor the situations they allow,
     and a changed hash costs a profile run.
+
+    `automations` (spec §17.3) is part of it whenever the edge says it — an
+    empty list too: "none" is a statement. None = they could not be read; the
+    hash is then the one of a body without the field.
     """
-    content = {"language": language, "timezone": timezone, "home": home, "entities": entities}
+    content: dict[str, Any] = {
+        "language": language,
+        "timezone": timezone,
+        "home": home,
+        "entities": entities,
+    }
+    if automations is not None:
+        content["automations"] = automations
     return hashlib.sha256(canonical_json(content).encode("utf-8")).hexdigest()
 
 

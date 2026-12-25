@@ -130,6 +130,23 @@ def test_hash_is_stable_and_sensitive_to_content() -> None:
     assert _hash(entities=[{"name": "Işık", "entity_id": "light.a"}]) == _hash()
 
 
+def test_the_automations_are_hashed_whenever_they_are_said() -> None:
+    """Spec §17.3. Not said (they could not be read) = the hash of a body without them."""
+    automation = {
+        "triggers": [{"platform": "sun", "event": "sunrise"}],
+        "actions": [{"service": "cover.open_cover", "entity_ids": ["cover.a"]}],
+        "partial": False,
+    }
+
+    assert _hash(automations=None) == _hash()
+    assert _hash(automations=[]) != _hash()  # "none" is a statement
+    assert _hash(automations=[automation]) != _hash(automations=[])
+    assert _hash(automations=[{**automation, "partial": True}]) != _hash(automations=[automation])
+    assert _hash(automations=[dict(reversed(automation.items()))]) == _hash(
+        automations=[automation]
+    )
+
+
 # ── registry events ──────────────────────────────────────────────────────────
 def test_only_changes_that_can_alter_the_inventory_are_relevant() -> None:
     assert registry_change_is_relevant("create", None, ENTITY_CHANGE_KEYS) is True

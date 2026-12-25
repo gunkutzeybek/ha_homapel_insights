@@ -55,10 +55,14 @@ custom-repository step goes away.
 ## What is collected
 
 - **On/off behaviour**: `light`, `switch`, `fan`, `climate`, `cover`,
-  `media_player` — aggregated into on-intervals, not raw state logs.
+  `media_player` — aggregated into on-intervals, not raw state logs. An
+  on-interval is real use: a device that drops off the network and comes back in
+  the same state (`open → unavailable → open`) has not been used again.
 - **Who started it**: each on-interval is tagged `manual` when a person started
   it rather than a Home Assistant automation or script (left out when that is
-  not known).
+  not known). What an automation triggered by the clock or the sun did counts as
+  the automation's, and a slow device (a shutter that is `opening` for a while)
+  is attributed to whoever began the movement.
 - **Occupancy context**: a home-vs-away timeline built from your `person`
   entities, used only to tag each on-interval with an `away` flag (silent when
   no person has a device tracker). Raw `device_tracker`s are never used.
@@ -70,6 +74,13 @@ custom-repository step goes away.
   manufacturer and model, and the states it can be in. Sent when your devices
   change, at most once a day otherwise. It never contains states, persons,
   trackers, coordinates, or the sensors of a tracked phone.
+- **What your home already does by itself** (with the inventory, from 0.7.0):
+  for each enabled automation, what starts it (sunrise + 30 min, a time, a
+  device's state) and which service it calls on which of the devices above — so
+  Laris does not offer you an automation you already have. Never its name or
+  description, never the text of a template, never a person, tracker or helper
+  it mentions; an automation that touches none of the listed devices is not
+  sent at all.
 - **A snapshot when a situation fires** (Laris Situations): the current state of
   the few devices that situation watches — "the salon climate is cooling" — and
   when each last changed. Only devices the inventory already names; never a
@@ -137,7 +148,9 @@ action: "Nobody is home but the living-room AC is on. Shall I turn it off?"
 `schema_version: 3` — Laris Situations, Contract A of
 `../proactive_service/plans/LARIS_SITUATIONS_SPEC.md`:
 
-- `POST /v1/insights/inventory` — the home's inventory (A1).
+- `POST /v1/insights/inventory` — the home's inventory (A1); from 0.7.0 with
+  `automations` (spec §17.3) — the cloud must accept the field before a home
+  runs 0.7.0.
 - `GET /v1/insights/situations` — the home's situations, with `ETag` /
   `If-None-Match` (A2); `POST /v1/insights/situations/report` — what was armed
   and what was refused (A2b).

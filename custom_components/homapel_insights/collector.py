@@ -11,7 +11,12 @@ streams shipped with each observation so the cloud LLM can reason about them:
 
 Each on-event is also tagged `manual` (a person started it, not an automation).
 The history API returns states without their context, so that comes from a
-second, narrow read of the recorder's context columns (`_read_change_origins`).
+second, narrow read of the recorder's context columns (`_read_change_origins`)
+and of the automation and script runs it kept (`_read_automation_contexts`).
+
+An on-event is real use (spec §17.1, §17.2): a connection drop inside it does
+not end it, and its origin is the row that began the change
+(`analysis.rollup.on_periods`).
 
 Periodic-only for MVP (the plan's recommendation); live streaming is deferred to
 a later safety allowlist.
@@ -34,7 +39,7 @@ from .analysis.household import tracked_person_ids
 from .analysis.models import EntityWindow
 from .analysis.occupancy import OccupancyTimeline, build_occupancy, presence_intervals
 from .analysis.origin import ChangeOrigins
-from .analysis.rollup import StateSpan, build_windows
+from .analysis.rollup import StateSpan, build_windows, on_periods
 from .household import person_snapshots
 
 if TYPE_CHECKING:
@@ -64,6 +69,12 @@ ANALYZED_DOMAINS = {"light", "switch", "fan", "climate", "cover", "media_player"
 # Context rows are read in chunks so the IN (...) list stays well under SQLite's
 # bound-variable limit on any install.
 _ORIGIN_CHUNK = 500
+
+# The events Home Assistant records when an automation or a script starts a run.
+_RUN_EVENT_TYPES = ("automation_triggered", "script_started")
+# A run can change a state long after it started (a `delay`, a `wait`): runs
+# that began this long before the window are read too.
+_RUN_LOOKBEHIND = timedelta(days=1)
 
 # Energy sensor units we know how to total (cumulative meters).
 _ENERGY_UNITS = {"kWh": 1.0, "Wh": 0.001}
@@ -133,17 +144,21 @@ def _states_to_spans(
     end_ts,  # noqa: ANN001
     origins: ChangeOrigins | None = None,
 ) -> list[StateSpan]:
+    """One entity's on-periods, each with who started it."""
+    domain = entity_id.split(".", 1)[0]
     return [
         StateSpan(
             entity_id=entity_id,
-            state=state,
-            start=start,
-            end=end,
+            state=period.state,
+            start=period.start,
+            end=period.end,
             # `manual` is looked up, not read off the state: recorder history
             # states carry an empty context. Unknown stays None.
-            manual=origins.lookup(entity_id, start) if origins is not None else None,
+            manual=origins.lookup(entity_id, period.origin_at)
+            if origins is not None and period.origin_at is not None
+            else None,
         )
-        for state, start, end in _state_spans(states, end_ts)
+        for period in on_periods(domain, _state_spans(states, end_ts))
     ]
 
 
@@ -169,11 +184,13 @@ def _read_change_origins(
 ) -> ChangeOrigins:
     """Read who started each state change of `entity_ids` (recorder executor).
 
-    The recorder stores the context of every state change (`context_user_id_bin`,
-    `context_parent_id_bin`) but its history API drops it, so this reads those two
-    columns directly — only for rows that are a real state change, only as
-    "set / not set". It leans on the recorder's table layout, which is not a
-    public API; the caller treats any failure as "origin unknown".
+    The recorder stores the context of every state change (`context_id_bin`,
+    `context_user_id_bin`, `context_parent_id_bin`) but its history API drops
+    it, so this reads those columns directly — only for rows that are a real
+    state change; user and parent only as "set / not set", the context id to
+    match it against the automation and script runs. It leans on the recorder's
+    table layout, which is not a public API; the caller treats any failure as
+    "origin unknown".
     """
     # Imported here, not at module level: if a future Home Assistant moves these
     # internals, only this lookup fails — not the whole integration.
@@ -199,6 +216,7 @@ def _read_change_origins(
                     States.last_updated_ts,
                     States.context_user_id_bin.is_not(None),
                     States.context_parent_id_bin.is_not(None),
+                    States.context_id_bin,
                 )
                 .where(States.metadata_id.in_(metadata_ids[offset : offset + _ORIGIN_CHUNK]))
                 .where(States.last_updated_ts > start_ts)
@@ -210,7 +228,7 @@ def _read_change_origins(
                     | (States.last_changed_ts == States.last_updated_ts)
                 )
             )
-            for metadata_id, updated_ts, has_user, has_parent in session.execute(stmt):
+            for metadata_id, updated_ts, has_user, has_parent, context_id in session.execute(stmt):
                 if updated_ts is None:
                     continue
                 origins.add(
@@ -218,8 +236,35 @@ def _read_change_origins(
                     updated_ts,
                     has_user=bool(has_user),
                     has_parent=bool(has_parent),
+                    context_id=context_id,
                 )
     return origins
+
+
+def _read_automation_contexts(hass: HomeAssistant, start: datetime, end: datetime) -> set[bytes]:
+    """Context ids of the automation and script runs recorded around the window.
+
+    An automation triggered by the clock or the sun starts a context with no
+    parent, so the state change alone looks like a wall switch. The recorded
+    `automation_triggered` / `script_started` event carries the same context id
+    — that is how Home Assistant's own logbook ties the two together (spec
+    §17.2). Recorder internals again: the caller treats any failure as "no runs
+    known", which is what this integration did before.
+    """
+    from homeassistant.components.recorder.db_schema import Events, EventTypes
+    from homeassistant.components.recorder.util import session_scope
+    from sqlalchemy import select
+
+    stmt = (
+        select(Events.context_id_bin)
+        .join(EventTypes, Events.event_type_id == EventTypes.event_type_id)
+        .where(EventTypes.event_type.in_(_RUN_EVENT_TYPES))
+        .where(Events.time_fired_ts > (start - _RUN_LOOKBEHIND).timestamp())
+        .where(Events.time_fired_ts < end.timestamp())
+        .where(Events.context_id_bin.is_not(None))
+    )
+    with session_scope(hass=hass, read_only=True) as session:
+        return {context_id for (context_id,) in session.execute(stmt)}
 
 
 def _read_history(
@@ -240,6 +285,15 @@ def _read_history(
             exc_info=_LOGGER.isEnabledFor(logging.DEBUG),
         )
         origins = None
+    if origins is not None:
+        try:
+            origins.mark_automated(_read_automation_contexts(hass, start, end))
+        except Exception:  # the events tables are not what this code expects
+            _LOGGER.warning(
+                "could not read automation runs from the recorder; what a time- "
+                "or sun-triggered automation did is uploaded as manual",
+                exc_info=_LOGGER.isEnabledFor(logging.DEBUG),
+            )
     return history, origins
 
 
