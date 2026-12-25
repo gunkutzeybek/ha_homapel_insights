@@ -108,8 +108,15 @@ action: "Nobody is home but the living-room AC is on. Shall I turn it off?"
   **Don't do this again**, which puts the situation back to asking — from the
   moment you tap it, even if the cloud cannot be reached. A home with no phone
   to tell is never acted in unasked.
-- If the cloud is unreachable, nothing is asked; a standing permission keeps
-  working and still tells you what was done.
+- **Things Laris can only tell you about.** Some situations have nothing Laris
+  could do — a window or the door left open while nobody is home, a leak
+  sensor in a home without a valve. Those are *notices*: one notification
+  that says what is open, with no Yes / No and one button, **Don't tell me
+  again**, which switches that notice off from the moment you tap it. The
+  notification is taken down by itself once it is no longer the case. Nothing
+  is ever run for a notice.
+- If the cloud is unreachable, nothing is asked or told; a standing permission
+  keeps working and still tells you what was done.
 - What a situation may do is a fixed list enforced inside the integration:
   switching off, pausing, closing, locking — and, only ever after your Yes,
   switching on or changing a temperature. Only the first group can ever run
@@ -135,12 +142,17 @@ action: "Nobody is home but the living-room AC is on. Shall I turn it off?"
   `If-None-Match` (A2); `POST /v1/insights/situations/report` — what was armed
   and what was refused (A2b).
 - `POST /v1/insights/situations/{situation_id}/fired` — a situation fired; the
-  answer says whether to ask (A3).
+  answer says whether to ask, or to tell (A3).
 - `POST /v1/insights/situations/events/{event_id}/feedback` — accepted /
-  rejected / expired (A4).
+  rejected / expired (A4). Never sent for a notice.
 - `POST /v1/insights/situations/{situation_id}/mode` — a mode change asked for
   on a notification: `ask` from "Don't do this again", `act` from a Yes to the
-  follow-up (A5).
+  follow-up, `off` from "Don't tell me again" under a notice (A5).
+
+A list item's `type` is `offer` (also when the field is absent) or `notice`
+(spec §15, understood from 0.6.0 on); an item of any other type is reported
+`invalid` and not watched. The cloud reads `integration_version` from the
+inventory upload to know whether a home may be sent notices.
 
 All authenticate with `Authorization: Bearer <api_key>`. The two existing routes
 stay on version 2.

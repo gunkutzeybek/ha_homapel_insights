@@ -89,7 +89,9 @@
     "situation_standing_question": "Bundan sonra bunu sormadan yapayım mı?",
     "situation_standing_on": "Tamam, bundan sonra sormadan yapacağım.",
     "situation_standing_off": "Tamam, bundan sonra önce soracağım.",
-    "situation_standing_refused": "Bunu sormadan yapmama izin yok, sormaya devam edeceğim."
+    "situation_standing_refused": "Bunu sormadan yapmama izin yok, sormaya devam edeceğim.",
+    "situation_mute": "Bir daha bildirme",
+    "situation_notice_off": "Tamam, bunu bir daha bildirmeyeceğim."
   },
   "services": {
     "upload_test_signal": {

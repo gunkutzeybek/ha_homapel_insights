@@ -89,7 +89,9 @@
     "situation_standing_question": "Shall I do this without asking from now on?",
     "situation_standing_on": "OK, from now on I will do this without asking.",
     "situation_standing_off": "OK, from now on I will ask first.",
-    "situation_standing_refused": "I am not allowed to do this without asking, so I will keep asking."
+    "situation_standing_refused": "I am not allowed to do this without asking, so I will keep asking.",
+    "situation_mute": "Don't tell me again",
+    "situation_notice_off": "OK, I won't tell you about this again."
   },
   "services": {
     "upload_test_signal": {

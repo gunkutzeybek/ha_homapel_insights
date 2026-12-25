@@ -49,7 +49,7 @@ Dealers (planned, not built) have no footprint here.
 - **What Laris may do in a home is decided on the edge, in code.** Situation actions run only through `analysis/safe_actions.py` (spec §6): explicit `entity_id` targets from the inventory, switch-off class without asking, switch-on class only after a Yes, never unlock / open a door / alarm. A model or the cloud never widens that.
 - **Wire contracts are shared.** `const.py`/upload models mirror `laris_insights/app/contracts.py` (`SCHEMA_VERSION = 2` for observations and feedback); a change lands in both repos together. The Laris Situations routes are `SITUATIONS_SCHEMA_VERSION = 3` and are fixed by the shared spec, not by either repo.
 
-### Laris Situations (edge phases 1–3 built, not released)
+### Laris Situations (edge phases 1–3 released in 0.5.0; notices built for 0.6.0)
 
 Besides the 14-day habit analysis, Laris notices what is happening *now* and offers a one-time action. The cross-repo contracts live in **`../proactive_service/plans/LARIS_SITUATIONS_SPEC.md`** (owned by the coordinating session — never edit it from here; a wrong contract is a report). This repo's part, by phase:
 
@@ -58,6 +58,7 @@ Besides the 14-day habit analysis, Laris notices what is happening *now* and off
 | 1 Foundations | `binary_sensor.laris_home_occupied` (spec §5) + the excluded-persons option; collector uses the same rule, device-area fallback, `manual` read from the recorded context; inventory upload (A1) | built |
 | 2 Ask | load + arm situations (A2/A2b), fired → notification → answer (A3/A4), safe-action check (§6) | built |
 | 3 Act and revoke | local execution in `act`, "Don't do this again", `offer_standing`, A5, `sync_situations` service (A6) | built |
+| §15 Notices (0.6.0) | `type: notice` — a situation with no action: armed and reported like any other, a fire is only told (A3 → the cloud's text, one button "Don't tell me again" → A5 `off`), cleared when it passes; unknown `type` → `invalid` | built |
 
 ---
 
@@ -81,16 +82,18 @@ custom_components/homapel_insights/
   situations.py      Laris Situations: load (A2, ETag) → arm with HA's trigger/condition
                      helpers → report (A2b) → fired (A3) → ask → answer (A4), or in
                      mode `act`: act → tell; clears an ask whose situation has passed;
-                     mode changes from notification buttons (A5); `sync_situations` (A6)
+                     mode changes from notification buttons (A5); `sync_situations` (A6);
+                     notices (§15): tell, track, take down, "Don't tell me again"
   analysis/          HA-free logic (unit-tested via conftest sys.path shim): rollup,
                      occupancy timeline, household rule, change origin, privacy,
                      inventory filter / cap / hash / "is an upload due?",
                      safe_actions (spec §6), situations (what version 1 allows,
                      arming plan, fired snapshot, the cloud's answer, ask-or-act,
-                     kept mode changes)
+                     kept mode changes, offer vs. notice)
   delivery.py        mobile-app notifications with translated Accept/Reject actions;
                      situation asks (Yes / No), `acted` notices ("Don't do this
-                     again"), the standing-permission offer, follow-ups, clearing
+                     again"), the standing-permission offer, follow-ups, clearing;
+                     notices (one button, one tag per situation)
   executor.py        on-edge execution of accepted actions; situation actions go
                      through the safe-action check, service call by service call
   storage.py         HA Store for local state
@@ -156,6 +159,23 @@ Dev install: copy `custom_components/homapel_insights/` into HA's `config/custom
   opposite: nothing changes here until the cloud has accepted it and the list says so.
 - **The cloud bumps `revision` on a mode change**, so a grant or a revoke re-arms the
   situation (a running `for` timer is lost, an open ask on the old revision expires).
+- **A notice has no way to an action.** `parse_situations` reads a `type: notice` item
+  without action, `can_act` or `acted_text` (and refuses one that carries an action);
+  `_async_arm` skips the safe-action check for it; `_async_run_action` — the only caller of
+  `execute_situation_action` in the manager — returns False for it; a notice accepts one
+  button (`sit_mute`) and no other situation accepts that one. `tests/test_situations.py`
+  spies on the check, the executor and the standing offer to pin that.
+- **A notice does not age.** An ask is over after 12 hours (A4 `expired`); a notice has no
+  answer to wait for, so it stays up while it is true and is taken down when it passes, is
+  switched off, changes revision or leaves the list. The cloud is not told (no A4). One
+  notification per situation (tag `…_situation_notice_<situation_id>`): a newer fire
+  replaces the older text.
+- **"Don't tell me again" is local first**, like a revoke: kept in `mode_changes` as `off`,
+  the notice is not told from the tap on, and the entry goes when a fetched list says `off`.
+- **`integration_version` is the manifest's `version`** (`async_get_integration`), sent with
+  every inventory upload; the setup upload always goes out, so an update is told on the
+  restart it needs. The cloud gates notices on it (>= 0.6.0): bump the manifest with a
+  release, never a literal.
 - **Two execution paths, on purpose.** Habit suggestions (`run_action` /
   `install_automation`) run the cloud's draft as a script after an Accept; situation actions
   never do — they are single service calls checked against `analysis/safe_actions.py` and

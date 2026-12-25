@@ -92,7 +92,11 @@ SITUATION_VERBS = frozenset({BTN_SITUATION_YES, BTN_SITUATION_NO})
 BTN_SITUATION_STOP = "sit_stop"
 BTN_SITUATION_ALWAYS = "sit_always"
 BTN_SITUATION_KEEP = "sit_keep"
-SITUATION_MODE_VERBS = frozenset({BTN_SITUATION_STOP, BTN_SITUATION_ALWAYS, BTN_SITUATION_KEEP})
+#   "Don't tell me again" under a notice (spec §15) — the only button a notice has.
+BTN_SITUATION_MUTE = "sit_mute"
+SITUATION_MODE_VERBS = frozenset(
+    {BTN_SITUATION_STOP, BTN_SITUATION_ALWAYS, BTN_SITUATION_KEEP, BTN_SITUATION_MUTE}
+)
 
 # Feedback verbs sent to the cloud /feedback endpoint. These MUST match the
 # cloud's FeedbackActionLiteral (app/contracts.py): accepted | rejected | snoozed.
@@ -140,3 +144,6 @@ SITUATION_STANDING_REFUSED = (
     "situation_standing_refused",
     "Bunu sormadan yapmama izin yok, sormaya devam edeceğim.",
 )
+# A notice (spec §15): its one button, and what the edge says once it was tapped.
+SITUATION_MUTE_LABEL = ("situation_mute", "Bir daha bildirme")
+SITUATION_NOTICE_OFF = ("situation_notice_off", "Tamam, bunu bir daha bildirmeyeceğim.")
