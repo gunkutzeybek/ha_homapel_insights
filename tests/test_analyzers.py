@@ -6,15 +6,23 @@ cloud owns dedup (one upserted row per entity). These tests cover the senses:
 collect → roll up → project → minimize.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
+import pytest
 from analysis.household import PersonSnapshot, home_occupied, tracked_person_ids
 from analysis.models import EntityWindow, OnEvent
 from analysis.observation import on_event_to_wire, to_observation
 from analysis.occupancy import build_occupancy, merge_intervals, presence_intervals
 from analysis.origin import ChangeOrigins, is_manual
 from analysis.privacy import apply_privacy
-from analysis.rollup import StateSpan, build_windows
+from analysis.rollup import (
+    GAP_STATES,
+    TRANSITIONAL_STATES,
+    OnPeriod,
+    StateSpan,
+    build_windows,
+    on_periods,
+)
 
 
 def _dt(day: int, hour: int, minute: int = 0) -> datetime:
@@ -95,9 +103,7 @@ def test_to_observation_keeps_null_energy_and_empty_events() -> None:
 
 # ── privacy minimization ──────────────────────────────────────────────────────
 def test_privacy_coarsens_on_event_start_to_the_hour() -> None:
-    obs = to_observation(
-        EntityWindow("light.living", "light", [OnEvent(_dt(1, 19, 42), 1800)])
-    )
+    obs = to_observation(EntityWindow("light.living", "light", [OnEvent(_dt(1, 19, 42), 1800)]))
     [out] = apply_privacy([obs])
     # minute/second precision dropped; floored to 19:00.
     assert out["on_events"][0]["start"] == _dt(1, 19).isoformat()
@@ -235,3 +241,173 @@ def test_change_origins_tolerate_float_rounding() -> None:
     # The recorder's float is a hair off the microsecond the datetime rounds to.
     origins.add("light.a", changed.timestamp() - 0.0000006, has_user=False, has_parent=True)
     assert origins.lookup("light.a", changed) is False
+
+
+def test_the_context_of_an_automation_run_is_not_manual() -> None:
+    """A sun- or time-triggered automation has no parent; its run is the tell (§17.2)."""
+    assert is_manual(has_user=False, has_parent=False, automated=True) is False
+    assert is_manual(has_user=False, has_parent=True, automated=True) is False
+    assert is_manual(has_user=True, has_parent=False, automated=True) is True  # a person ran it
+
+
+def test_change_origins_know_the_runs_the_recorder_kept() -> None:
+    origins = ChangeOrigins()
+    sunrise_run, wall_switch = b"\x01" * 16, b"\x02" * 16
+    origins.add(
+        "cover.a", _dt(1, 8).timestamp(), has_user=False, has_parent=False, context_id=sunrise_run
+    )
+    origins.add(
+        "cover.b", _dt(1, 8).timestamp(), has_user=False, has_parent=False, context_id=wall_switch
+    )
+    origins.add("cover.c", _dt(1, 8).timestamp(), has_user=False, has_parent=False)
+    assert origins.lookup("cover.a", _dt(1, 8)) is True  # before the runs are known
+
+    origins.mark_automated([sunrise_run, None])
+
+    assert origins.automated_contexts == 1
+    assert origins.lookup("cover.a", _dt(1, 8)) is False
+    assert origins.lookup("cover.b", _dt(1, 8)) is True
+    assert origins.lookup("cover.c", _dt(1, 8)) is True  # no context id recorded
+
+
+# ── real use: on-periods (§17.1, §17.2) ──────────────────────────────────────
+T0 = datetime(2026, 12, 25, 5, 0, tzinfo=UTC)
+
+
+def _at(minute: float) -> datetime:
+    return T0 + timedelta(minutes=minute)
+
+
+def _stretches(*steps: tuple[str, float], until: float) -> list[tuple[str, datetime, datetime]]:
+    """(state, minute it began) → (state, start, end) stretches, as the collector makes them."""
+    starts = [minute for _state, minute in steps] + [until]
+    return [(state, _at(begin), _at(starts[i + 1])) for i, (state, begin) in enumerate(steps)]
+
+
+def _periods(domain: str, *steps: tuple[str, float], until: float) -> list[tuple]:
+    """(state, start minute, end minute, origin minute or None) of each on-period."""
+
+    def minute(moment: datetime | None) -> float | None:
+        return None if moment is None else (moment - T0).total_seconds() / 60
+
+    return [
+        (p.state, minute(p.start), minute(p.end), minute(p.origin_at))
+        for p in on_periods(domain, _stretches(*steps, until=until))
+    ]
+
+
+def test_a_connection_drop_does_not_end_an_on_period() -> None:
+    periods = _periods(
+        "cover",
+        ("open", 0),
+        ("unavailable", 10),
+        ("open", 10.2),
+        ("unknown", 20),
+        ("open", 21),
+        until=60,
+    )
+
+    assert periods == [("open", 0, 60, 0)]
+
+
+def test_a_shutter_that_only_lost_its_connection_was_used_once() -> None:
+    """The owner's terrace shutter: `open` ↔ `unavailable` 1363 times, about 12 s each."""
+    steps: list[tuple[str, float]] = []
+    for drop in range(1363):
+        steps += [("open", drop * 10), ("unavailable", drop * 10 + 9.8)]
+    steps.append(("open", 13630))
+
+    periods = _periods("cover", *steps, until=14400)
+
+    assert periods == [("open", 0, 14400, 0)]
+
+
+def test_a_period_ends_where_the_gap_began_when_the_state_differs_afterwards() -> None:
+    assert _periods("light", ("on", 0), ("unavailable", 10), ("off", 12), until=60) == [
+        ("on", 0, 10, 0)
+    ]
+    # ...and when the device has not come back by the end of the window.
+    assert _periods("light", ("on", 0), ("unavailable", 10), until=60) == [("on", 0, 10, 0)]
+    # Another "on" state is another period, and nobody saw who started it.
+    assert _periods("climate", ("heat", 0), ("unavailable", 10), ("cool", 12), until=60) == [
+        ("heat", 0, 10, 0),
+        ("cool", 12, 60, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "before", [[("closed", 0), ("unavailable", 5)], [("unavailable", 0)], [("unknown", 0)]]
+)
+def test_a_period_that_begins_out_of_a_gap_has_no_known_origin(before: list) -> None:
+    [period] = _periods("cover", *before, ("open", 8), until=60)
+
+    assert period == ("open", 8, 60, None)
+
+
+def test_without_a_gap_nothing_changes() -> None:
+    assert _periods("light", ("off", 0), ("on", 5), ("off", 9), ("on", 20), until=60) == [
+        ("on", 5, 9, 5),
+        ("on", 20, 60, 20),
+    ]
+    assert _periods("light", ("off", 0), until=60) == []
+    assert on_periods("light", []) == []
+
+
+def test_a_gap_between_two_offs_is_nothing() -> None:
+    assert _periods("light", ("off", 0), ("unavailable", 5), ("off", 6), ("on", 9), until=60) == [
+        ("on", 9, 60, 9)
+    ]
+
+
+def test_the_origin_of_a_slow_change_is_the_row_that_began_it() -> None:
+    """`closed → opening → open`: the shutter is open from the last row, started at the first."""
+    assert _periods("cover", ("closed", 0), ("opening", 5), ("open", 5.3), until=60) == [
+        ("open", 5.3, 60, 5)
+    ]
+    # A partly closed shutter that stops is open again; whoever began the move did it.
+    assert _periods("cover", ("open", 0), ("closing", 5), ("open", 5.2), until=60) == [
+        ("open", 0, 5, 0),
+        ("open", 5.2, 60, 5),
+    ]
+    assert _periods("media_player", ("idle", 0), ("buffering", 5), ("playing", 5.1), until=60) == [
+        ("playing", 5.1, 60, 5)
+    ]
+
+
+def test_a_transitional_state_means_nothing_in_a_domain_that_has_none() -> None:
+    # A light does not "open"; the origin stays the row that turned it on.
+    assert _periods("light", ("off", 0), ("opening", 5), ("on", 6), until=60) == [("on", 6, 60, 6)]
+
+
+def test_a_slow_change_and_a_gap() -> None:
+    # Lost while moving and back in the same movement: still one change.
+    assert _periods(
+        "cover",
+        ("closed", 0),
+        ("opening", 5),
+        ("unavailable", 5.1),
+        ("opening", 5.2),
+        ("open", 5.4),
+        until=60,
+    ) == [("open", 5.4, 60, 5)]
+    # Lost while moving and back already open: nobody saw it arrive.
+    assert _periods(
+        "cover", ("closed", 0), ("opening", 5), ("unavailable", 5.1), ("open", 5.4), until=60
+    ) == [("open", 5.4, 60, None)]
+    # The movement itself came out of a gap.
+    assert _periods(
+        "cover", ("closed", 0), ("unavailable", 4), ("opening", 5), ("open", 5.4), until=60
+    ) == [("open", 5.4, 60, None)]
+    # Something else happened in between: the earlier movement is not the origin.
+    assert _periods("cover", ("opening", 0), ("closed", 1), ("open", 5), until=60) == [
+        ("open", 5, 60, 5)
+    ]
+
+
+def test_what_counts_as_a_gap_and_as_a_transition() -> None:
+    assert {"unavailable", "unknown"} == GAP_STATES
+    assert {
+        "cover": {"opening", "closing"},
+        "media_player": {"buffering"},
+    } == TRANSITIONAL_STATES
+    assert isinstance(on_periods("light", _stretches(("on", 0), until=1))[0], OnPeriod)
