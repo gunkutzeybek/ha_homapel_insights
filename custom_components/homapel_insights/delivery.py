@@ -14,7 +14,10 @@ Laris Situations asks (LARIS_SITUATIONS_SPEC.md §4 A3) go out the same way, wit
 the same Yes / No labels but their own verbs and tag, so an ask can be cleared
 from every phone once the situation has passed. What Laris did on its own is
 told with one button, "Don't do this again"; the follow-up "without asking from
-now on?" has Yes / No again. Those three buttons carry the situation id.
+now on?" has Yes / No again. A notice (spec §15) — something Laris can only
+tell about — has one button too, "Don't tell me again", and one tag per
+situation, so a newer notice replaces the older one. Those buttons carry the
+situation id.
 """
 
 from __future__ import annotations
@@ -36,11 +39,13 @@ from .const import (
     BTN_REJECT_TRANSLATION_KEY,
     BTN_SITUATION_ALWAYS,
     BTN_SITUATION_KEEP,
+    BTN_SITUATION_MUTE,
     BTN_SITUATION_NO,
     BTN_SITUATION_STOP,
     BTN_SITUATION_YES,
     DOMAIN,
     KIND_RUN_ACTION,
+    SITUATION_MUTE_LABEL,
     SITUATION_STOP_LABEL,
     TRANSLATION_CATEGORY_COMMON,
 )
@@ -184,7 +189,7 @@ async def deliver_situation_ask(hass: HomeAssistant, event_id: str, title: str, 
     )
 
 
-async def deliver_situation_notice(
+async def deliver_situation_followup(
     hass: HomeAssistant, event_id: str, title: str, message: str
 ) -> bool:
     """A plain follow-up on the same tag (it replaces the ask where it is still up)."""
@@ -255,9 +260,47 @@ async def deliver_standing_notice(
     hass: HomeAssistant, situation_id: str, title: str, message: str
 ) -> bool:
     """What became of the standing permission (it replaces the offer where it is still up)."""
-    return await deliver_situation_notice(hass, f"standing_{situation_id}", title, message)
+    return await deliver_situation_followup(hass, f"standing_{situation_id}", title, message)
 
 
 async def clear_standing_offer(hass: HomeAssistant, situation_id: str) -> bool:
     """One answer is the answer: take the offer down from every phone."""
     return await clear_situation_notification(hass, f"standing_{situation_id}")
+
+
+# --- notices (spec §15) -----------------------------------------------------
+
+
+def notice_tag(situation_id: str) -> str:
+    """Tag of a situation's notice: one per situation, the newest replaces the older."""
+    return situation_tag(f"notice_{situation_id}")
+
+
+async def deliver_notice(hass: HomeAssistant, situation_id: str, title: str, body: str) -> bool:
+    """Tell every phone about something Laris cannot fix. One button, no Yes / No."""
+    mute = await async_common_text(hass, *SITUATION_MUTE_LABEL)
+    return await _notify_all(
+        hass,
+        {
+            "title": title or _DEFAULT_TITLE,
+            "message": body,
+            "data": {
+                "tag": notice_tag(situation_id),
+                "actions": [
+                    {"action": _encode_action(BTN_SITUATION_MUTE, situation_id), "title": mute}
+                ],
+            },
+        },
+    )
+
+
+async def deliver_notice_followup(
+    hass: HomeAssistant, situation_id: str, title: str, message: str
+) -> bool:
+    """A plain message in the notice's place (after "Don't tell me again")."""
+    return await deliver_situation_followup(hass, f"notice_{situation_id}", title, message)
+
+
+async def clear_notice(hass: HomeAssistant, situation_id: str) -> bool:
+    """Take a notice down from every phone: it is no longer the case."""
+    return await clear_situation_notification(hass, f"notice_{situation_id}")

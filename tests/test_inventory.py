@@ -8,7 +8,9 @@ the hourly poll (retry / daily copy). The HA-free rules are in
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -341,6 +343,30 @@ async def test_a_failed_upload_is_retried_by_the_hourly_poll(
     # …until a day has passed.
     await _advance(hass, freezer, timedelta(hours=23))
     assert len(_inventory_posts(aioclient_mock)) == 2
+
+
+async def test_an_update_is_told_on_the_next_setup_although_nothing_changed(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """The cloud reads `integration_version` to know what this edge understands (§15).
+
+    An update restarts Home Assistant; the setup upload goes out even though the
+    inventory, and so its hash, is what the cloud already has.
+    """
+    _home(hass)
+    _mock_cloud(aioclient_mock)
+    entry = _entry(hass)
+    await _setup(hass, entry)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    await _setup(hass, entry)
+
+    first, second = _inventory_posts(aioclient_mock)
+    assert first["inventory_hash"] == second["inventory_hash"]
+    manifest = Path(__file__).parents[1] / "custom_components" / DOMAIN / "manifest.json"
+    released = json.loads(manifest.read_text(encoding="utf-8"))["version"]
+    assert second["integration_version"] == released == "0.6.0"
 
 
 async def test_a_cloud_without_the_route_does_not_break_the_poll(

@@ -1,8 +1,8 @@
 """Situation rules (HA-free) — LARIS_SITUATIONS_SPEC.md §4 A2–A5 and §6.
 
 The safe-action table, what version 1 allows in a trigger / condition, the
-arming plan, the `fired` snapshot, the cloud's answer to it, and when the edge
-acts on its own or keeps a mode change.
+arming plan, the `fired` snapshot, the cloud's answer to it, when the edge
+acts on its own or keeps a mode change, and what a notice is (§15).
 `tests/test_situations.py` covers the same flow on a real Home Assistant.
 """
 
@@ -26,6 +26,8 @@ from analysis.situations import (
     MODE_ACT,
     MODE_ASK,
     MODE_OFF,
+    TYPE_NOTICE,
+    TYPE_OFFER,
     Situation,
     armed,
     ask_expired,
@@ -33,7 +35,9 @@ from analysis.situations import (
     fire_allowed,
     fire_mode,
     invalid,
+    is_muted,
     is_revoked,
+    notice_allowed,
     parse_fired_response,
     parse_situations,
     plan_arming,
@@ -378,6 +382,7 @@ def test_off_and_unknown_modes_are_listed_but_not_watched_nor_reported() -> None
             "situations": [
                 _item(situation_id="off", mode="off", trigger=[{"platform": "template"}]),
                 _item(situation_id="new", mode="whisper"),
+                _item(situation_id="odd", mode=["ask"]),
             ]
         }
     )
@@ -385,6 +390,7 @@ def test_off_and_unknown_modes_are_listed_but_not_watched_nor_reported() -> None
     assert [(s.situation_id, s.mode, s.watched) for s in parsed.situations] == [
         ("off", MODE_OFF, False),
         ("new", MODE_OFF, False),
+        ("odd", MODE_OFF, False),
     ]
     assert parsed.rejected == []
 
@@ -633,3 +639,178 @@ def test_only_a_kept_change_to_ask_is_a_revoke() -> None:
 )
 def test_when_a_kept_mode_change_is_settled(change: dict, listed: Situation, settled: bool) -> None:
     assert settled_mode_changes({"a": change}, [listed]) == (["a"] if settled else [])
+
+
+# ── notices (spec §15) ───────────────────────────────────────────────────────
+WINDOW = "binary_sensor.salon_penceresi"
+
+
+def _notice_item(**overrides: object) -> dict:
+    """ "Nobody is home and a window is open": nothing in the home can close it."""
+    return _item(
+        **{
+            "situation_id": "33333333-3333-3333-3333-333333333333",
+            "key": "away_opening_open",
+            "category": "security",
+            "type": "notice",
+            "can_act": False,
+            "cannot_act_reason": "no_action",
+            "trigger": [{"platform": "state", "entity_id": OCCUPANCY, "to": "off"}],
+            "condition": [
+                {"condition": "state", "entity_id": OCCUPANCY, "state": "off"},
+                {"condition": "state", "entity_id": [WINDOW], "state": "on", "match": "any"},
+            ],
+            "action": None,
+            "watch_entities": [WINDOW, OCCUPANCY],
+            "ask_text": {"title": "Pencere açık", "body": "Evde kimse yok ama bir pencere açık."},
+            "acted_text": None,
+            **overrides,
+        }
+    )
+
+
+def test_a_notice_is_read_without_an_action() -> None:
+    parsed = parse_situations({"schema_version": 3, "situations": [_notice_item()]})
+
+    [situation] = parsed.situations
+    assert parsed.rejected == []
+    assert situation.type == TYPE_NOTICE and situation.is_notice and situation.watched
+    assert situation.action == {} and not situation.can_act
+    assert (situation.acted_title, situation.acted_body) == ("", "")
+    assert situation.ask_body == "Evde kimse yok ama bir pencere açık."
+
+
+@pytest.mark.parametrize("item", [_item(), _item(type=None), _item(type="offer")])
+def test_an_item_without_a_type_is_an_offer(item: dict) -> None:
+    [situation] = parse_situations({"situations": [item]}).situations
+
+    assert situation.type == TYPE_OFFER and not situation.is_notice
+    assert situation.action and situation.can_act
+
+
+@pytest.mark.parametrize("unknown", ["reminder", "", 7, ["notice"], {"kind": "notice"}])
+def test_a_type_the_edge_does_not_know_is_reported_and_never_listed(unknown: object) -> None:
+    parsed = parse_situations(
+        {
+            "situations": [
+                _item(situation_id="new", revision=3, type=unknown),
+                _item(situation_id="new-but-off", mode="off", type=unknown),
+            ]
+        }
+    )
+
+    assert parsed.situations == []
+    [rejected] = parsed.rejected  # the switched-off one is nobody's problem
+    assert (rejected.situation_id, rejected.revision, rejected.status) == ("new", 3, INVALID)
+    assert "unknown situation type" in rejected.error
+
+
+def test_a_notice_that_carries_an_action_is_refused() -> None:
+    action = _action(_call("climate.turn_off", "climate.salon"))
+    parsed = parse_situations(
+        {
+            "situations": [
+                _notice_item(situation_id="armed-to-act", action=action),
+                _notice_item(situation_id="empty-is-none", action={}),
+            ]
+        }
+    )
+
+    assert [s.situation_id for s in parsed.situations] == ["empty-is-none"]
+    assert [(r.situation_id, r.error) for r in parsed.rejected] == [
+        ("armed-to-act", "a notice cannot have an action")
+    ]
+
+
+def test_what_a_notice_may_not_have_is_never_read() -> None:
+    """Whatever the item claims: no `can_act`, no text to say after acting."""
+    item = _notice_item(mode="act", can_act=True, acted_text={"title": "x", "body": "Kapattım."})
+
+    [situation] = parse_situations({"situations": [item]}).situations
+
+    assert situation.watched and not situation.can_act and situation.acted_body == ""
+    assert fire_mode(situation, action_safe=True, revoked=False) == MODE_ASK
+
+
+def test_a_notice_still_needs_a_trigger_and_a_text() -> None:
+    parsed = parse_situations(
+        {
+            "situations": [
+                _notice_item(situation_id="a", trigger=[]),
+                _notice_item(situation_id="b", ask_text=None),
+                _notice_item(situation_id="c", trigger=[{"platform": "template"}]),
+            ]
+        }
+    )
+
+    assert parsed.situations == []
+    assert [r.situation_id for r in parsed.rejected] == ["a", "b", "c"]
+
+
+def _notice(mode: str = MODE_ASK, **overrides: object) -> Situation:
+    return Situation("n", 1, mode, [], [], {}, type=TYPE_NOTICE, **overrides)
+
+
+def test_a_notice_is_never_acted_on_nor_offered_a_standing_permission() -> None:
+    """Even if a `Situation` were built with everything an acting one has."""
+    loaded = _notice(MODE_ACT, can_act=True, acted_body="Kapattım.")
+
+    assert fire_mode(loaded, action_safe=True, revoked=False) == MODE_ASK
+    assert not standing_offer_allowed(
+        _notice(can_act=True, acted_body="Kapattım."), offered=True, action_safe=True
+    )
+
+
+def test_a_notice_is_told_until_somebody_says_dont_tell_me_again() -> None:
+    assert notice_allowed(_notice(), muted=False)
+    assert not notice_allowed(_notice(), muted=True)
+    assert not notice_allowed(_notice(MODE_OFF), muted=False)
+    assert not notice_allowed(_standing(MODE_ASK), muted=False)  # an offer is asked, not told
+
+
+def test_only_a_kept_change_to_off_is_a_mute() -> None:
+    assert is_muted({"mode": MODE_OFF, "revision": 1, "send": True})
+    assert is_muted({"mode": MODE_OFF, "revision": 1, "send": False})
+    assert not is_muted({"mode": MODE_ASK, "revision": 1, "send": True})
+    assert not is_muted(None)
+    assert not is_revoked({"mode": MODE_OFF, "revision": 1, "send": True})
+
+
+@pytest.mark.parametrize(
+    ("change", "listed", "settled"),
+    [
+        # over once the list has switched it off
+        ({"mode": MODE_OFF, "revision": 1, "send": False}, _situation("a", 2, MODE_OFF), True),
+        ({"mode": MODE_OFF, "revision": 1, "send": True}, _situation("a", 1, MODE_OFF), True),
+        # ...held while the list still tells, heard by the cloud or not
+        ({"mode": MODE_OFF, "revision": 1, "send": False}, _situation("a", 1, MODE_ASK), False),
+        ({"mode": MODE_OFF, "revision": 1, "send": True}, _situation("a", 4, MODE_ASK), False),
+        # the cloud heard it and somebody switched it on again afterwards
+        ({"mode": MODE_OFF, "revision": 1, "send": False}, _situation("a", 3, MODE_ASK), True),
+        # the situation is gone
+        ({"mode": MODE_OFF, "revision": 1, "send": True}, _situation("b", 1, MODE_ASK), True),
+    ],
+)
+def test_when_a_kept_mute_is_settled(change: dict, listed: Situation, settled: bool) -> None:
+    assert settled_mode_changes({"a": change}, [listed]) == (["a"] if settled else [])
+
+
+def test_a_notice_answer_is_read() -> None:
+    decision = parse_fired_response(
+        {
+            "schema_version": 3,
+            "event_id": "ev-9",
+            "decision": "notify",
+            "reason": "ok",
+            "notification": {
+                "kind": "notice",
+                "title": "Pencere açık",
+                "body": "Evde kimse yok; salon penceresi açık.",
+                "offer_standing": False,
+            },
+        }
+    )
+
+    assert decision.notify and decision.kind == "notice"
+    assert decision.body == "Evde kimse yok; salon penceresi açık."
+    assert not decision.offer_standing

@@ -4,8 +4,9 @@ Cloud dedupe is handled cloud-side (one upserted row per entity), so this keeps
 only the small local state the edge owns: when we last ran, feedback actions
 awaiting the next upload poll, which inventory the cloud last accepted, and the
 Laris Situations state — the list the cloud last sent (with its ETag), the asks
-that are still waiting for an answer, answers the cloud has not heard yet, and
-mode changes asked for on a notification that are not settled yet.
+that are still waiting for an answer, the notices that are up on a phone,
+answers the cloud has not heard yet, and mode changes asked for on a
+notification that are not settled yet.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ class InsightsStore:
             "inventory": {},
             "situations": {},
             "open_asks": {},
+            "open_notices": {},
             "situation_feedback": [],
             "mode_changes": {},
         }
@@ -46,6 +48,7 @@ class InsightsStore:
         self._data.setdefault("inventory", {})
         self._data.setdefault("situations", {})
         self._data.setdefault("open_asks", {})
+        self._data.setdefault("open_notices", {})
         self._data.setdefault("situation_feedback", [])
         self._data.setdefault("mode_changes", {})
 
@@ -107,6 +110,17 @@ class InsightsStore:
 
     def pop_open_ask(self, event_id: str) -> dict | None:
         return self._data["open_asks"].pop(event_id, None)
+
+    @property
+    def open_notices(self) -> dict[str, dict]:
+        """Notices that are up on a phone, by situation id (one per situation)."""
+        return self._data["open_notices"]
+
+    def set_open_notice(self, situation_id: str, notice: dict) -> None:
+        self._data["open_notices"][situation_id] = notice
+
+    def pop_open_notice(self, situation_id: str) -> dict | None:
+        return self._data["open_notices"].pop(situation_id, None)
 
     def queue_situation_feedback(self, event_id: str, action: str, executed: bool) -> None:
         """Keep an answer the cloud could not be told (retried by the poll)."""

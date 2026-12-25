@@ -1,10 +1,11 @@
-"""Laris Situations on a real HA — LARIS_SITUATIONS_SPEC.md §4 A2–A6, §6.
+"""Laris Situations on a real HA — LARIS_SITUATIONS_SPEC.md §4 A2–A6, §6, §15.
 
 Load → arm → report; a trigger fires → `fired` → the phone is asked → the answer
 runs the action (through the safe-action check) and goes back to the cloud. With
 a standing permission the action runs first and the phone is told; the
-permission is given and taken back from notification buttons (A5). The
-cloud is a fake that keeps what it was sent. The HA-free rules are in
+permission is given and taken back from notification buttons (A5). A notice
+(§15) is only ever told, with one button that switches it off. The cloud is a
+fake that keeps what it was sent. The HA-free rules are in
 `tests/test_situation_rules.py`; what the HA helpers themselves do is pinned in
 `tests/test_ha_trigger_helpers.py`.
 """
@@ -32,6 +33,7 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import (
     AiohttpClientMockResponse,
 )
 
+from custom_components.homapel_insights import situations as situations_module
 from custom_components.homapel_insights.const import (
     CONF_API_KEY,
     CONF_CLOUD_BASE_URL,
@@ -1436,3 +1438,473 @@ async def test_a_target_outside_the_known_entities_is_refused(hass: HomeAssistan
         hass, SID, action, mode="ask", known_entities={"light.salon", "light.other"}
     )
     assert len(turned_off) == 1
+
+
+# ── notices: something Laris can only tell about (§15) ───────────────────────
+NID = "33333333-3333-3333-3333-333333333333"
+NOTICE_TAG = f"{DOMAIN}_situation_notice_{NID}"
+NOTICE_MODE_URL = f"{SITUATIONS_URL}/{NID}/mode"
+MUTE_ACTION = f"{DOMAIN}__sit_mute::{NID}"
+WINDOW = "binary_sensor.salon_penceresi"
+DOOR = "binary_sensor.dis_kapi"
+OPENINGS = [WINDOW, DOOR]
+TOLD_TITLE = "Ev boşken açık kalan var"
+TOLD = "Evde kimse yok; salon penceresi açık."
+
+
+def notice(**overrides: Any) -> dict[str, Any]:
+    """ "Nobody is home and a window or the door is open": nothing can close them."""
+    item: dict[str, Any] = {
+        "situation_id": NID,
+        "revision": 1,
+        "key": "away_opening_open",
+        "category": "security",
+        "type": "notice",
+        "title": "Ev boşken açık pencere ya da kapı",
+        "description": "Evde kimse yokken bir pencere ya da kapı açıksa haber veririm.",
+        "mode": "ask",
+        "can_act": False,
+        "cannot_act_reason": "no_action",
+        "trigger": [
+            {
+                "platform": "state",
+                "entity_id": OCCUPANCY_ENTITY_ID,
+                "to": "off",
+                "for": {"minutes": 10},
+            },
+            {"platform": "state", "entity_id": OPENINGS, "to": "on"},
+        ],
+        "condition": [
+            {"condition": "state", "entity_id": OCCUPANCY_ENTITY_ID, "state": "off"},
+            {"condition": "state", "entity_id": OPENINGS, "state": "on", "match": "any"},
+        ],
+        "action": None,
+        "watch_entities": [*OPENINGS, OCCUPANCY_ENTITY_ID],
+        "ask_text": {
+            "title": TOLD_TITLE,
+            "body": "Evde kimse yok ama bir pencere ya da kapı açık.",
+        },
+        "acted_text": None,
+        "cooldown_minutes": 240,
+        "night_specific": False,
+    }
+    item.update(overrides)
+    return item
+
+
+def _told(**notification: Any) -> dict[str, Any]:
+    """The cloud's answer to a notice that fired: it names what is open."""
+    return FakeCloud.notify(**{"kind": "notice", "title": TOLD_TITLE, "body": TOLD, **notification})
+
+
+def _opening(hass: HomeAssistant, entity_id: str, state: str) -> None:
+    device_class = "window" if entity_id == WINDOW else "door"
+    hass.states.async_set(entity_id, state, {"device_class": device_class})
+
+
+async def _notice_home(hass: HomeAssistant, cloud: FakeCloud, *items: dict) -> MockConfigEntry:
+    """A home whose salon window is open, and a cloud that has a notice for it."""
+    _opening(hass, WINDOW, "on")
+    _opening(hass, DOOR, "off")
+    cloud.situations = list(items) or [notice()]
+    cloud.fired_answer = _told()
+    return await _setup(hass)
+
+
+def _tells(phone: list) -> list[dict]:
+    return _with_button(phone, "sit_mute")
+
+
+@pytest.fixture
+def action_path(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every way from a situation to running something. A notice must reach none."""
+    reached: list[str] = []
+
+    def _spy(name: str) -> None:
+        real = getattr(situations_module, name)
+
+        def _reached(*args: Any, **kwargs: Any) -> Any:
+            reached.append(name)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(situations_module, name, _reached)
+
+    for name in ("check_situation_action", "execute_situation_action", "deliver_standing_offer"):
+        _spy(name)
+    return reached
+
+
+async def test_a_notice_is_armed_and_reported_like_any_situation(
+    hass: HomeAssistant, cloud: FakeCloud
+) -> None:
+    entry = await _notice_home(
+        hass,
+        cloud,
+        situation(),
+        notice(),
+        notice(situation_id="from-the-future", revision=4, type="reminder"),
+        notice(situation_id="with-an-action", action=CLIMATE_OFF),
+        notice(situation_id="switched-off", mode="off"),
+    )
+
+    assert _manager(hass, entry).armed_ids == {SID, NID}
+    [report] = cloud.reports
+    results = {r["situation_id"]: r for r in report["results"]}
+    assert results[SID]["status"] == "armed"
+    assert results[NID] == {"situation_id": NID, "revision": 1, "status": "armed"}
+    assert results["from-the-future"]["status"] == "invalid"
+    assert results["from-the-future"]["revision"] == 4
+    assert "unknown situation type" in results["from-the-future"]["error"]
+    assert results["with-an-action"]["status"] == "invalid"
+    assert "switched-off" not in results
+
+
+@pytest.mark.parametrize(
+    ("language", "label"), [("tr", "Bir daha bildirme"), ("en", "Don't tell me again")]
+)
+async def test_a_notice_that_fires_is_told_with_the_clouds_words_and_one_button(
+    hass: HomeAssistant,
+    cloud: FakeCloud,
+    phone: list,
+    freezer: Any,
+    action_path: list,
+    language: str,
+    label: str,
+) -> None:
+    hass.config.language = language
+    entry = await _notice_home(hass, cloud)
+
+    await _everyone_leaves(hass, freezer)
+
+    [(url, fire, _headers)] = cloud.calls("post", "/fired")
+    assert url == f"{SITUATIONS_URL}/{NID}/fired"
+    assert fire["schema_version"] == 3
+    assert (fire["revision"], fire["mode"], fire["acted"], fire["action_ok"]) == (
+        1,
+        "ask",
+        False,
+        None,
+    )
+    # What the cloud names the open ones from.
+    assert [(s["entity_id"], s["state"]) for s in fire["snapshot"]] == [
+        (WINDOW, "on"),
+        (DOOR, "off"),
+        (OCCUPANCY_ENTITY_ID, "off"),
+    ]
+    # The cloud's sentence, not the list's — and nothing to say Yes or No to.
+    assert [call.data for call in phone] == [
+        {
+            "title": TOLD_TITLE,
+            "message": TOLD,
+            "data": {"tag": NOTICE_TAG, "actions": [{"action": MUTE_ACTION, "title": label}]},
+        }
+    ]
+    assert _store(hass, entry).open_notices[NID]["event_id"] == EVENT_ID
+    assert cloud.feedback == [] and cloud.modes == []
+    assert action_path == []
+
+
+@pytest.mark.parametrize("answer", ["unreachable", 500, "suppressed", "an ask"])
+async def test_a_notice_stays_quiet_unless_the_cloud_says_tell(
+    hass: HomeAssistant, cloud: FakeCloud, phone: list, freezer: Any, answer: Any
+) -> None:
+    entry = await _notice_home(hass, cloud)
+    if answer == "unreachable":
+        cloud.fired_unreachable = True
+    elif answer == 500:
+        cloud.fired_status = 500
+    elif answer == "suppressed":
+        cloud.fired_answer = cloud.suppress("daily_cap")
+    else:
+        cloud.fired_answer = cloud.notify()  # a Yes / No question about nothing
+
+    await _everyone_leaves(hass, freezer)
+
+    assert len(cloud.fires) == 1
+    assert phone == [] and cloud.feedback == []
+    assert _store(hass, entry).open_notices == {}
+
+
+async def test_a_notice_is_not_told_in_a_home_without_a_phone(
+    hass: HomeAssistant, cloud: FakeCloud, freezer: Any
+) -> None:
+    await _notice_home(hass, cloud)
+
+    await _everyone_leaves(hass, freezer)
+
+    assert cloud.fires == []
+
+
+@pytest.mark.parametrize("how", ["the window is closed", "somebody comes home"])
+async def test_a_notice_is_taken_down_when_it_stops_being_true(
+    hass: HomeAssistant, cloud: FakeCloud, phone: list, freezer: Any, how: str
+) -> None:
+    entry = await _notice_home(hass, cloud)
+    await _everyone_leaves(hass, freezer)
+    phone.clear()
+
+    if how == "the window is closed":
+        _opening(hass, WINDOW, "off")
+        await _settle(hass)
+    else:
+        await _person(hass, "home")
+
+    assert [call.data for call in phone] == [
+        {"message": "clear_notification", "data": {"tag": NOTICE_TAG}}
+    ]
+    assert _store(hass, entry).open_notices == {}
+    assert cloud.feedback == []  # there is no A4 for a notice
+
+
+async def test_a_notice_stays_up_for_as_long_as_it_is_true(
+    hass: HomeAssistant, cloud: FakeCloud, phone: list, freezer: Any
+) -> None:
+    """An ask is over after twelve hours; an open window is still an open window."""
+    entry = await _notice_home(hass, cloud)
+    await _everyone_leaves(hass, freezer)
+
+    await _advance(hass, freezer, timedelta(hours=13))
+    assert _clears(phone) == [] and NID in _store(hass, entry).open_notices
+
+    _opening(hass, WINDOW, "off")
+    await _settle(hass)
+    assert len(_clears(phone)) == 1 and cloud.feedback == []
+
+
+async def test_a_newer_notice_replaces_the_older_one(
+    hass: HomeAssistant, cloud: FakeCloud, phone: list, freezer: Any
+) -> None:
+    entry = await _notice_home(hass, cloud)
+    await _everyone_leaves(hass, freezer)
+
+    _opening(hass, DOOR, "on")  # right away: too soon to call the cloud again
+    await _settle(hass)
+    assert len(cloud.fires) == 1
+
+    _opening(hass, DOOR, "off")
+    await _advance(hass, freezer, timedelta(minutes=6))
+    newer = "55555555-5555-5555-5555-555555555555"
+    cloud.fired_answer = {**_told(body="Evde kimse yok; salon penceresi ve dış kapı açık.")}
+    cloud.fired_answer["event_id"] = newer
+    _opening(hass, DOOR, "on")
+    await _settle(hass)
+
+    assert len(cloud.fires) == 2
+    assert [s["state"] for s in cloud.fires[-1]["snapshot"]] == ["on", "on", "off"]
+    first, second = _tells(phone)
+    assert first["data"]["tag"] == second["data"]["tag"] == NOTICE_TAG  # same place on the phone
+    assert second["message"] == "Evde kimse yok; salon penceresi ve dış kapı açık."
+    assert _clears(phone) == []
+    assert _store(hass, entry).open_notices[NID]["event_id"] == newer
+
+
+async def test_a_notice_that_is_up_survives_a_restart(
+    hass: HomeAssistant, cloud: FakeCloud, phone: list, freezer: Any
+) -> None:
+    entry = await _notice_home(hass, cloud)
+    await _everyone_leaves(hass, freezer)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _clears(phone) == []
+
+    _opening(hass, WINDOW, "off")
+    await _settle(hass)
+
+    assert _clears(phone) == [{"message": "clear_notification", "data": {"tag": NOTICE_TAG}}]
+
+
+async def test_a_notice_ends_when_it_is_switched_off_elsewhere(
+    hass: HomeAssistant, cloud: FakeCloud, phone: list, freezer: Any
+) -> None:
+    entry = await _notice_home(hass, cloud)
+    await _everyone_leaves(hass, freezer)
+
+    cloud.situations = [notice(mode="off", revision=2)]  # on the dashboard, or by voice
+    cloud.etag = '"v2"'
+    await _advance(hass, freezer, timedelta(hours=1))
+
+    assert _clears(phone) == [{"message": "clear_notification", "data": {"tag": NOTICE_TAG}}]
+    assert _manager(hass, entry).armed_ids == set() and cloud.feedback == []
+
+
+@pytest.mark.parametrize(
+    ("language", "said"),
+    [
+        ("tr", "Tamam, bunu bir daha bildirmeyeceğim."),
+        ("en", "OK, I won't tell you about this again."),
+    ],
+)
+async def test_dont_tell_me_again_switches_the_notice_off(
+    hass: HomeAssistant,
+    cloud: FakeCloud,
+    phone: list,
+    freezer: Any,
+    action_path: list,
+    language: str,
+    said: str,
+) -> None:
+    hass.config.language = language
+    entry = await _notice_home(hass, cloud)
+    await _everyone_leaves(hass, freezer)
+    phone.clear()
+
+    await _tap(hass, "sit_mute", NID)
+
+    assert cloud.modes == [
+        (NOTICE_MODE_URL, {"schema_version": 3, "mode": "off", "source": "notification"})
+    ]
+    # In the notice's place, on every phone.
+    assert [call.data for call in phone] == [
+        {"title": TOLD_TITLE, "message": said, "data": {"tag": NOTICE_TAG}}
+    ]
+    store = _store(hass, entry)
+    assert store.mode_changes == {} and store.open_notices == {}  # the new list says `off`
+    assert _manager(hass, entry).armed_ids == set()
+
+    await _leaves_again(hass, freezer)
+
+    assert len(cloud.fires) == 1 and len(phone) == 1
+    assert cloud.feedback == [] and action_path == []
+
+
+async def test_dont_tell_me_again_counts_from_the_tap_even_when_the_cloud_cannot_hear_it(
+    hass: HomeAssistant, cloud: FakeCloud, phone: list, freezer: Any
+) -> None:
+    entry = await _notice_home(hass, cloud)
+    await _everyone_leaves(hass, freezer)
+    cloud.mode_unreachable = True
+    phone.clear()
+
+    await _tap(hass, "sit_mute", NID)
+
+    assert [call.data["message"] for call in phone] == ["OK, I won't tell you about this again."]
+    assert _store(hass, entry).mode_changes == {NID: {"mode": "off", "revision": 1, "send": True}}
+
+    # The list still says "tell"; the home keeps quiet all the same.
+    await _leaves_again(hass, freezer)
+    assert len(cloud.fires) == 1 and _tells(phone) == []
+
+    # The next poll tells the cloud, and its new list settles it.
+    cloud.mode_unreachable = False
+    await _advance(hass, freezer, timedelta(hours=1))
+    assert [body["mode"] for _url, body in cloud.modes] == ["off", "off"]
+    assert _store(hass, entry).mode_changes == {}
+    assert _manager(hass, entry).armed_ids == set()
+    await _advance(hass, freezer, timedelta(hours=1))
+    assert len(cloud.modes) == 2
+
+
+async def test_a_mute_the_cloud_has_not_heard_survives_a_restart(
+    hass: HomeAssistant, cloud: FakeCloud, phone: list, freezer: Any
+) -> None:
+    entry = await _notice_home(hass, cloud)
+    await _everyone_leaves(hass, freezer)
+    cloud.mode_unreachable = True
+    await _tap(hass, "sit_mute", NID)
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    await _leaves_again(hass, freezer)
+
+    assert len(cloud.fires) == 1 and len(_tells(phone)) == 1
+
+
+async def test_a_mute_the_cloud_took_holds_until_the_list_says_so(
+    hass: HomeAssistant, cloud: FakeCloud, phone: list, freezer: Any
+) -> None:
+    """The A5 went through but the list could not be fetched: still not told."""
+    entry = await _notice_home(hass, cloud)
+    await _everyone_leaves(hass, freezer)
+    cloud.list_status = 503
+
+    await _tap(hass, "sit_mute", NID)
+
+    assert _store(hass, entry).mode_changes == {NID: {"mode": "off", "revision": 1, "send": False}}
+    await _leaves_again(hass, freezer)
+    assert len(cloud.fires) == 1
+
+    cloud.list_status = 200
+    await _advance(hass, freezer, timedelta(hours=1))
+    assert _store(hass, entry).mode_changes == {} and len(cloud.modes) == 1
+
+
+async def test_the_mute_button_of_a_notice_that_is_already_off_changes_nothing(
+    hass: HomeAssistant, cloud: FakeCloud, phone: list
+) -> None:
+    await _notice_home(hass, cloud, notice(mode="off"))
+
+    await _tap(hass, "sit_mute", NID)  # a phone that had not caught up
+
+    assert cloud.modes == []
+    assert [call.data["message"] for call in phone] == ["OK, I won't tell you about this again."]
+
+
+@pytest.mark.parametrize(
+    ("verb", "target"),
+    [
+        ("sit_stop", NID),
+        ("sit_always", NID),
+        ("sit_keep", NID),
+        ("sit_yes", EVENT_ID),
+        ("sit_no", EVENT_ID),
+        ("sit_yes", NID),
+        ("sit_mute", SID),  # an offer is not switched off from a notification
+        ("sit_mute", "99999999-9999-9999-9999-999999999999"),
+        ("sit_mute", "../../feedback"),
+    ],
+)
+async def test_a_button_that_does_not_belong_is_ignored(
+    hass: HomeAssistant,
+    cloud: FakeCloud,
+    phone: list,
+    climate_off: list,
+    freezer: Any,
+    verb: str,
+    target: str,
+) -> None:
+    """A notice has one button, and no other situation has that one.
+
+    The offer next to it fires too and the cloud (wrongly) answers it with a
+    notice: an offer is never told as one.
+    """
+    entry = await _notice_home(hass, cloud, situation(), notice())
+    await _everyone_leaves(hass, freezer)
+    assert len(cloud.fires) == 2 and len(phone) == 1 and len(_tells(phone)) == 1
+    phone.clear()
+
+    await _tap(hass, verb, target)
+
+    assert cloud.modes == [] and cloud.feedback == []
+    assert phone == [] and climate_off == []
+    assert NID in _store(hass, entry).open_notices
+
+
+async def test_a_notice_is_only_ever_told_whatever_the_list_and_the_cloud_say(
+    hass: HomeAssistant,
+    cloud: FakeCloud,
+    phone: list,
+    climate_off: list,
+    freezer: Any,
+    action_path: list,
+) -> None:
+    """A list that calls a notice `act`, and an answer that offers a standing permission."""
+    await _notice_home(
+        hass,
+        cloud,
+        notice(mode="act", can_act=True, acted_text={"title": "x", "body": "Kapattım."}),
+    )
+    cloud.fired_answer = _told(offer_standing=True)
+
+    await _everyone_leaves(hass, freezer)
+    for verb, target in (("sit_yes", EVENT_ID), ("sit_always", NID), ("sit_stop", NID)):
+        await _tap(hass, verb, target)
+
+    [fire] = cloud.fires
+    assert (fire["mode"], fire["acted"], fire["action_ok"]) == ("ask", False, None)
+    assert len(phone) == 1 and len(_tells(phone)) == 1
+    assert cloud.modes == [] and cloud.feedback == []
+    assert climate_off == [] and action_path == []

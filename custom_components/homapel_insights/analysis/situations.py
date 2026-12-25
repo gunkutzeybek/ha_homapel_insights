@@ -11,7 +11,9 @@ Home Assistant is decided here so it can be tested without one:
 * reading the cloud's answer to `fired`,
 * when an unanswered ask is over,
 * whether a fire is asked about or acted on, and what happens to a mode change
-  a notification button asked for (A5).
+  a notification button asked for (A5),
+* what a notice is (spec §15): a situation with no action, which Laris can only
+  tell about — and what the edge refuses to do for one.
 
 `situations.py` (HA-coupled) arms the configs with HA's trigger and condition
 helpers and feeds these functions.
@@ -31,6 +33,12 @@ MODE_OFF = "off"
 MODE_ASK = "ask"
 MODE_ACT = "act"
 WATCHED_MODES = frozenset({MODE_ASK, MODE_ACT})
+
+# Spec §15. An offer comes with an action Laris may run; a notice has none and
+# is only ever told. A list item without a `type` is an offer.
+TYPE_OFFER = "offer"
+TYPE_NOTICE = "notice"
+KNOWN_TYPES = frozenset({TYPE_OFFER, TYPE_NOTICE})
 
 # What the cloud may author in version 1 (A2). The edge refuses anything else.
 ALLOWED_TRIGGERS = frozenset({"state", "numeric_state", "time", "sun"})
@@ -65,6 +73,8 @@ FEEDBACK_EXPIRED = "expired"
 DECISION_NOTIFY = "notify"
 KIND_ASK = "ask"
 KIND_ACTED = "acted"
+KIND_NOTICE = "notice"
+_KNOWN_KINDS = frozenset({KIND_ASK, KIND_ACTED, KIND_NOTICE})
 # `suppress` reasons that mean "your list is out of date" — fetch it again.
 STALE_REASONS = frozenset({"stale_revision", "mode_off"})
 
@@ -96,10 +106,16 @@ class Situation:
     acted_title: str = ""
     acted_body: str = ""
     can_act: bool = False
+    type: str = TYPE_OFFER
 
     @property
     def watched(self) -> bool:
         return self.mode in WATCHED_MODES
+
+    @property
+    def is_notice(self) -> bool:
+        """Nothing to run: Laris can only tell about it (spec §15)."""
+        return self.type == TYPE_NOTICE
 
 
 @dataclass(frozen=True)
@@ -223,7 +239,13 @@ def parse_situations(body: Any) -> ParsedList:
     """Read an A2 body. Unknown fields are ignored; an item without an id is skipped.
 
     An item in a mode the edge does not know is read as `off`: not watched, not
-    reported — a newer cloud must not get its situation retired for it.
+    reported — a newer cloud must not get its situation retired for it. An item
+    of a `type` the edge does not know is never armed, and reported `invalid`
+    when the list wants it watched.
+
+    A notice (spec §15) is read without an action, without `can_act` and without
+    an `acted_text`, whatever the item carries: nothing downstream can run or
+    grant what was never read. One that does carry an action is refused.
     """
     items = body.get("situations") if isinstance(body, Mapping) else None
     parsed = ParsedList()
@@ -242,18 +264,32 @@ def parse_situations(body: Any) -> ParsedList:
         seen.add(situation_id)
 
         mode = raw.get("mode")
-        if mode not in WATCHED_MODES:
+        if not isinstance(mode, str) or mode not in WATCHED_MODES:
             mode = MODE_OFF
+        kind = raw.get("type")
+        if kind is None:
+            kind = TYPE_OFFER
+        if not isinstance(kind, str) or kind not in KNOWN_TYPES:
+            if mode != MODE_OFF:
+                parsed.rejected.append(
+                    invalid(situation_id, revision, f"unknown situation type {str(kind)[:40]!r}")
+                )
+            continue
+        notice = kind == TYPE_NOTICE
         trigger, condition = raw.get("trigger"), raw.get("condition", [])
         action = raw.get("action")
         if mode != MODE_OFF and (error := shape_error(trigger, condition)):
+            parsed.rejected.append(invalid(situation_id, revision, error))
+            continue
+        if mode != MODE_OFF and notice and action:
+            error = "a notice cannot have an action"
             parsed.rejected.append(invalid(situation_id, revision, error))
             continue
         ask_title, ask_body = _text(raw.get("ask_text"))
         if mode != MODE_OFF and not ask_body:
             parsed.rejected.append(invalid(situation_id, revision, "ask_text has no body"))
             continue
-        acted_title, acted_body = _text(raw.get("acted_text"))
+        acted_title, acted_body = ("", "") if notice else _text(raw.get("acted_text"))
         watch = raw.get("watch_entities")
         parsed.situations.append(
             Situation(
@@ -262,7 +298,7 @@ def parse_situations(body: Any) -> ParsedList:
                 mode=mode,
                 trigger=list(trigger) if isinstance(trigger, list) else [],
                 condition=list(condition) if isinstance(condition, list) else [],
-                action=dict(action) if isinstance(action, Mapping) else {},
+                action=dict(action) if isinstance(action, Mapping) and not notice else {},
                 key=str(raw.get("key") or ""),
                 watch_entities=tuple(e for e in watch if isinstance(e, str))
                 if isinstance(watch, list)
@@ -271,7 +307,8 @@ def parse_situations(body: Any) -> ParsedList:
                 ask_body=ask_body,
                 acted_title=acted_title,
                 acted_body=acted_body,
-                can_act=raw.get("can_act") is True,
+                can_act=raw.get("can_act") is True and not notice,
+                type=kind,
             )
         )
     return parsed
@@ -358,7 +395,7 @@ def parse_fired_response(body: Any) -> FiredDecision:
     if body.get("decision") != DECISION_NOTIFY or not isinstance(notification, Mapping):
         return FiredDecision(notify=False, event_id=event_id, reason=reason)
     kind, text = notification.get("kind"), notification.get("body")
-    if not event_id or kind not in (KIND_ASK, KIND_ACTED) or not isinstance(text, str) or not text:
+    if not event_id or kind not in _KNOWN_KINDS or not isinstance(text, str) or not text:
         return FiredDecision(notify=False, event_id=event_id, reason=reason)
     return FiredDecision(
         notify=True,
@@ -390,9 +427,11 @@ def fire_mode(situation: Situation, *, action_safe: bool, revoked: bool) -> str:
     the Safe class of spec §6 (`action_safe`, checked here on the edge), the
     list carries the text to tell afterwards, and nobody in the home has taken
     the permission back since (`revoked`). Anything less is asked about.
+    A notice is never acted on: it has nothing to run.
     """
     if (
-        situation.mode == MODE_ACT
+        not situation.is_notice
+        and situation.mode == MODE_ACT
         and situation.can_act
         and action_safe
         and bool(situation.acted_body)
@@ -406,6 +445,7 @@ def standing_offer_allowed(situation: Situation, *, offered: bool, action_safe: 
     """After a Yes: may the edge ask "without asking from now on?" (A3 `offer_standing`)."""
     return (
         offered
+        and not situation.is_notice
         and situation.mode == MODE_ASK
         and situation.can_act
         and action_safe
@@ -418,6 +458,16 @@ def is_revoked(change: Any) -> bool:
     return isinstance(change, Mapping) and change.get("mode") == MODE_ASK
 
 
+def is_muted(change: Any) -> bool:
+    """Does this kept mode change switch the situation off ("Don't tell me again")?"""
+    return isinstance(change, Mapping) and change.get("mode") == MODE_OFF
+
+
+def notice_allowed(situation: Situation, *, muted: bool) -> bool:
+    """May a fire of this notice be told? Not once somebody said "Don't tell me again"."""
+    return situation.is_notice and situation.watched and not muted
+
+
 def settled_mode_changes(
     changes: Mapping[str, Mapping[str, Any]], listed: Collection[Situation]
 ) -> list[str]:
@@ -425,7 +475,8 @@ def settled_mode_changes(
 
     A change is kept as `{mode, revision, send}`: `send` while the cloud has not
     answered it, and — for a revoke — for as long as the list still says `act`,
-    so the home stops acting from the tap on, not from the next fetch on.
+    so the home stops acting from the tap on, not from the next fetch on. The
+    same holds for "Don't tell me again": kept until the list says `off`.
     """
     by_id = {situation.situation_id: situation for situation in listed}
     settled: list[str] = []
@@ -433,6 +484,8 @@ def settled_mode_changes(
         situation = by_id.get(situation_id)
         if situation is None:
             settled.append(situation_id)  # no such situation any more
+        elif change.get("mode") == MODE_OFF and situation.mode == MODE_OFF:
+            settled.append(situation_id)  # the list has switched it off
         elif change.get("mode") == MODE_ASK and situation.mode != MODE_ACT:
             settled.append(situation_id)  # the list no longer lets it act
         elif change.get("mode") == MODE_ACT and situation.mode == MODE_ACT:
